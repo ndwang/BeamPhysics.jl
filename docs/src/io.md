@@ -38,6 +38,8 @@ stored time without its offset.
 
 ## Writing Particles
 
+If the output file exists, `write_particle_group` replaces its entire contents.
+
 ```julia
 write_particle_group("particles_out.h5", pg)
 # If pg.t holds raw times, pass t_offset in seconds to write a separate timeOffset record.
@@ -79,6 +81,8 @@ Physical properties such as `fm.Bz` apply the component unit, scale, and phase
 on access. Additional file attributes are kept in `fm.metadata`.
 
 ## Writing Field Meshes
+
+If the output file exists, `write_fieldmesh` replaces its entire contents.
 
 ```julia
 write_fieldmesh("fields_out.h5", fm)

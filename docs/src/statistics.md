@@ -20,9 +20,9 @@ The mask must have one entry per particle and select at least one. A function
 selector receives the selected group.
 
 ```julia
-alive = pg.status .== 1
-mean(pg, :x; mask=alive)
-covariance_matrix(pg, :x, beta_x; mask=alive)
+mask = pg.x .> mean(pg, :x)  # particles above the charge-weighted mean x
+mean(pg, :x; mask)
+covariance_matrix(pg, :x, beta_x; mask)
 ```
 
 The same statistics can be applied to individual [particle slices](@ref Splitting).
