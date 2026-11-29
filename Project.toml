@@ -1,7 +1,7 @@
 name = "BeamPhysics"
 uuid = "f85cbb92-938a-4877-a34b-92f8b55ab56a"
 authors = ["ndwang <ndwang3@gmail.com>"]
-version = "0.1.0"
+version = "0.2.0"
 
 [deps]
 AtomicAndPhysicalConstants = "5c0d271c-5419-4163-b387-496237733d8b"
