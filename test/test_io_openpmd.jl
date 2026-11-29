@@ -1,5 +1,5 @@
 using HDF5
-using AtomicAndPhysicalConstants: Species, C_LIGHT, E_CHARGE
+using AtomicAndPhysicalConstants: C_LIGHT, E_CHARGE
 import BeamPhysics:
     pmd_init, pmd_field_init,
     write_component_data, write_pmd_bunch, write_pmd_field,
@@ -9,13 +9,161 @@ import BeamPhysics:
     is_constant_component, constant_component_value,
     all_components, component_str, offset_component_name,
     load_field_attrs,
-    COMPONENT_FROM_ALIAS, COMPONENT_ALIAS,
+    COMPONENT_FROM_ALIAS,
     write_unit_h5, read_unit_h5
 
 const _PARTICLE_FILE = joinpath(@__DIR__, "initial_particles.h5")
 const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
 
 @testset "I/O (openPMD)" begin
+
+    @testset "Bmad one-element scalar attributes" begin
+        mktempdir() do dir
+            file = joinpath(dir, "particles.h5")
+            pg = single_particle(pz=1e6, status=Int32(1), weight=2e-12)
+            write_particle_group(file, pg)
+            h5open(file, "r+") do h5
+                g = h5["data/1/electron"]
+                for (node, keys) in ((h5, ("basePath", "particlesPath")),
+                                     (g, ("speciesType", "numParticles", "totalCharge", "chargeUnitSI")),
+                                     (g["weight"], ("value", "unitSI", "unitSymbol")),
+                                     (g["particleStatus"], ("value",)))
+                    for key in keys
+                        value = attrs(node)[key]
+                        HDF5.delete_attribute(node, key)
+                        attrs(node)[key] = [value]
+                    end
+                end
+                @test constant_component_value(g["particleStatus"]) === Int32(1)
+                @test particle_array(g, "status"; slice=1) === Int32(1)
+                @test read_unit_h5(g["weight"]).symbol == "C"
+            end
+            restored = ParticleGroup(file)
+            @test restored.status isa Vector{Int32}
+            @test restored.status == pg.status
+            @test restored.weight == pg.weight
+        end
+    end
+
+    # External fixtures from Python openPMD-beamphysics (3110930). h5py writes
+    # the particle IDs as UInt64, including one above the signed 64-bit range.
+    @testset "Python openPMD files" begin
+        fixture(name) = joinpath(@__DIR__, "fixtures", name)
+        fm = FieldMesh(fixture("openpmd_python_rf.h5"))
+        ex = [100i + 10j + k + im*(1+i-2k) for i in 0:1, j in 0:2, k in 0:3]
+        @test fm.Ex ≈ ex .* (-2im)
+        @test fm.Bz ≈ fill((3 + 2im) * (-2im), size(ex))
+        @test fm.components[:Ex] == ex
+        @test fm.components[:Bz] == fill(3 + 2im, size(ex))
+        @test fm.field_scale == 2
+        @test fm.rf_phase == 0.25
+        @test fm.metadata["gridLowerBound"] == [-1, 2, 3]
+        @test fm.metadata["customParameter"] == 42
+        h5open(fixture("openpmd_python_rf.h5")) do h5
+            g = h5[only(field_paths(h5))]
+            axes = Tuple(attrs(g)["axisLabels"])
+            cut = (2, 2:3, 2:4)
+            @test component_data(g["electricField/x"]; axis_labels=axes, slice=cut) == ex[cut...]
+            @test component_data(g["magneticField/z"]; axis_labels=axes, slice=cut) == fill(3 + 2im, 2, 3)
+        end
+
+        path = fixture("openpmd_python_particles.h5")
+        pg = ParticleGroup(path)
+        ids = UInt64[101, 207, (UInt64(1) << 63) + 5]
+        @test pg.id == ids
+        @test pg.t ≈ [3, 7, 11] .* 1e-9
+        @test pg.extra[:spin_x] ≈ [1, 0, 0]
+        @test pg.extra[:p0c] ≈ fill(2e6, 3)
+        @test view(pg, 2:3).extra[:ix_ele] == [0, 2]
+
+        mktempdir() do dir
+            file = joinpath(dir, "particles.h5")
+            raw = ParticleGroup(path; include_time_offset=false)
+            @test raw.t ≈ [0, 1, 2] .* 1e-9
+            write_particle_group(file, raw; t_offset=[3, 6, 9] .* 1e-9)
+            @test isapprox(ParticleGroup(file), pg)
+            @test ParticleGroup(file).id == ids
+
+            for rows in (1:2:3, [3, 1])
+                write_particle_group(file, view(pg, rows))
+                restored = ParticleGroup(file)
+                @test isapprox(restored, pg[rows])
+                @test restored.id == ids[rows]
+            end
+
+            file = joinpath(dir, "field.h5")
+            fm.Ex[2, 1, 1] = 8 - 6im
+            ex[2, 1, 1] = 3 + 4im   # stored value before multiplication by -2im
+            write_fieldmesh(file, fm)
+            h5open(file) do h5
+                g = h5[only(field_paths(h5))]
+                @test attrs(g)["fieldScale"] == 2
+                @test attrs(g)["RFphase"] == 0.25
+                @test read(g["electricField/x"]) == permutedims(ex, (3, 2, 1))
+                @test attrs(g["magneticField/z"])["shape"] == collect(size(ex))
+            end
+            @test FieldMesh(file) == fm
+        end
+    end
+
+
+    @testset "saving a disabled RF map preserves the profile" begin
+        mktempdir() do dir
+            file = joinpath(dir, "zero-scale.h5")
+            cp(joinpath(@__DIR__, "fixtures", "openpmd_python_rf.h5"), file)
+            h5open(file, "r+") do h5
+                g = h5[only(field_paths(h5))]
+                HDF5.delete_attribute(g, "fieldScale")
+                attrs(g)["fieldScale"] = 0.0
+            end
+            fm = FieldMesh(file)
+            expected = copy(fm.components[:Ex])
+            expected[1, 1, 2] *= 0.98
+            fm.components[:Ex][1, 1, 2] *= 0.98
+            @test any(!iszero, expected)
+            @test all(iszero, fm.Ex)
+            @test_throws ArgumentError fm.Ex[1, 1, 1] = 1 + 2im
+            fm.Ex[1, 1, 1] = 0
+            write_fieldmesh(file, fm)
+            restored = FieldMesh(file)
+            @test restored.field_scale == 0.0
+            @test restored.components[:Ex] == expected
+            @test all(iszero, restored.Ex)
+            restored.field_scale = 2.0
+            @test restored.Ex ≈ -2im .* expected
+        end
+    end
+
+    @testset "static field profile and component unit round trip" begin
+        samples = reshape(ComplexF32[1.2345 + 3im, -3.51 - 2im], 2, 1, 1)
+        millitesla = PMDUnit("mT", 1e-3, "magnetic_field")
+        fm = FieldMesh(; geometry="rectangular", grid_origin=(0, 0, 0),
+                       grid_spacing=(0.1, 0.1, 0.1), grid_size=size(samples),
+                       ele_anchor_pt="center", harmonic=0, fundamental_frequency=0,
+                       field_scale=0.37, components=Dict(:Bz => samples),
+                       component_units=Dict(:Bz => millitesla))
+        mktempdir() do dir
+            file = joinpath(dir, "field.h5")
+            write_fieldmesh(file, fm)
+            restored = FieldMesh(file)
+            @test restored.components[:Bz] == samples
+            @test eltype(restored.components[:Bz]) === ComplexF32
+            @test restored.Bz ≈ real.(samples) .* (0.37 * 1e-3)
+            @test restored.component_units[:Bz].symbol == "mT"
+            @test restored.component_units[:Bz].scale == 1e-3
+            restored.field_scale = 1.6
+            write_fieldmesh(file, restored)
+            h5open(file) do h5
+                g = h5[only(field_paths(h5))]
+                bz = g["magneticField/z"]
+                @test attrs(g)["fieldScale"] == 1.6
+                @test attrs(bz)["unitSI"] == 1e-3
+                @test attrs(bz)["unitSymbol"] == "mT"
+                @test attrs(bz)["unitDimension"] == collect(millitesla.dims)
+                @test read(bz) == permutedims(samples, (3, 2, 1))
+            end
+        end
+    end
 
     # ── pmd_init / pmd_field_init ──────────────────────────────────────────
 
@@ -82,7 +230,7 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
             tmpfile = tempname() * ".h5"
             try
                 write_particle_group(tmpfile, pg)
-                pg2 = ParticleGroup(tmpfile)
+                pg2 = ParticleGroup(SubString(tmpfile, 1))
                 @test length(pg2) == 1
                 @test pg2.x  ≈ pg.x   rtol=1e-12
                 @test pg2.px ≈ pg.px  rtol=1e-12
@@ -382,6 +530,26 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         @test d["charge"]    == charge(pg)
     end
 
+    @testset "validate time offsets before writing" begin
+        pg = ParticleGroup(joinpath(@__DIR__, "fixtures", "openpmd_python_particles.h5"))
+        mktempdir() do dir
+            file = joinpath(dir, "particles.h5")
+            write_particle_group(file, pg[1])
+            original = read(file)
+            for offsets in ([1e-9, 2e-9], zeros(2))
+                @test_throws DimensionMismatch write_particle_group(file, pg; t_offset=offsets)
+                @test read(file) == original
+            end
+            h5open(file, "r+") do h5
+                @test_throws DimensionMismatch write_pmd_bunch(h5, particle_data_dict(pg);
+                                                              name="new_bunch", t_offset=zeros(2))
+                @test !haskey(h5, "new_bunch")
+            end
+            write_particle_group(file, pg; t_offset=1e-9)
+            @test ParticleGroup(file).t ≈ pg.t .+ 1e-9
+        end
+    end
+
     @testset "write_pmd_bunch round-trip" begin
         pg = single_particle(x=2e-3, px=3e5, pz=2e9, weight=5e-16)
         tmpfile = tempname() * ".h5"
@@ -414,12 +582,20 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
                     "gridSize"          => [10, 10, 10],
                     "harmonic"          => [0],
                 ),
-                "components" => Dict{String, Any}(
-                    "Ex" => fill(0.0, 10, 10, 10),
-                )
+                "components" => Dict(:Ex => fill(2.0, 10, 10, 10), :Bz => zeros(10, 10, 10)),
+                "component_units" => Dict(:Ex => PMDUnit("MV/m", 1e6, "electric_field")),
             )
             h5open(tmpfile, "w") do h5
                 pmd_field_init(h5)
+                for invalid in (
+                    Dict("components" => Dict("electricField/x" => zeros(10, 10, 10))),
+                    Dict("component_units" => Dict("Ex" => PMDUnit("V/m"))),
+                    Dict("component_units" => Dict(:Ey => PMDUnit("V/m"))),
+                    Dict("component_units" => Dict(:Ex => PMDUnit("T"))),
+                )
+                    @test_throws ArgumentError write_pmd_field(h5, merge(field_data, invalid); name="invalid")
+                    @test !haskey(h5, "invalid")
+                end
                 g = create_group(h5, "ExternalFieldPath/1")
                 write_pmd_field(g, field_data)
             end
@@ -431,9 +607,14 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
                 @test a["gridGeometry"] == "rectangular"
                 @test a["eleAnchorPt"]  == "center"
                 @test a["gridSize"]     == [10, 10, 10]
-                # Ex should be written as constant (all zeros)
-                @test haskey(g, "Ex")
+                @test attrs(g["electricField/x"])["unitSI"] == 1e6
+                @test attrs(g["magneticField/z"])["unitSI"] == 1
+                @test FieldMesh(g).Ex[1] == 2e6
             end
+            fm = FieldMesh(tmpfile)
+            fm.component_units[:Ex] = PMDUnit("T")
+            @test_throws ArgumentError write_fieldmesh(tmpfile, fm)
+            @test FieldMesh(tmpfile).Ex[1] == 2e6
         finally
             rm(tmpfile; force=true)
         end

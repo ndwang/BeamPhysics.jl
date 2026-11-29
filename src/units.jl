@@ -181,12 +181,18 @@ function Base.:*(a::PMDUnit, b::PMDUnit)
 end
 
 function Base.:/(a::PMDUnit, b::PMDUnit)
-    if a.symbol == b.symbol && a.scale == b.scale
-        return PMDUnit("", 1.0, ntuple(_ -> 0.0, 7))
+    scale = a.scale / b.scale
+    dims = a.dims .- b.dims
+    symbol = if a == b
+        ""
+    elseif is_identity(b)
+        a.symbol
+    else
+        numerator = isempty(a.symbol) ? "1" : a.symbol
+        denominator = occursin(r"[*/⋅·]", b.symbol) ? "($(b.symbol))" : b.symbol
+        "$numerator/$denominator"
     end
-    is_identity(b) && return a
-    sym = "$(a.symbol)/$(b.symbol)"
-    return PMDUnit(sym, a.scale / b.scale, NTuple{7,Float64}(a.dims .- b.dims))
+    return PMDUnit(symbol, scale, dims)
 end
 
 # ── Named-unit registry ────────────────────────────────────────────────────
@@ -208,9 +214,9 @@ const NAMED_UNITS = [
     PMDUnit("V",      1.0,                "electric_potential"),
     PMDUnit("c",      C_LIGHT,            "velocity"),
     PMDUnit("m/s",    1.0,                "velocity"),
-    PMDUnit("eV",     E_CHARGE,           "energy"),
+    PMDUnit("eV",     J_PER_EV,           "energy"),
     PMDUnit("J",      1.0,                "energy"),
-    PMDUnit("eV/c",   E_CHARGE/C_LIGHT,   "momentum"),
+    PMDUnit("eV/c",   J_PER_EV/C_LIGHT,   "momentum"),
     PMDUnit("W",      1.0, (2., 1., -3., 0., 0., 0., 0.)),          # power
     PMDUnit("T",      1.0,                "magnetic_field"),
 ]
@@ -288,7 +294,7 @@ end
 
 function _parse_single_unit(token::String)
     # Handle power notation: base^exp
-    m = match(r"^(.+)\^(.+)$", token)
+    m = match(r"^(.+)\^(\([^()]*\)|[^()]+)$", token)
     if m !== nothing
         base  = String(m[1])
         power = _parse_power(String(m[2]))
@@ -305,6 +311,9 @@ function _parse_power(s::String)
 end
 
 function _lookup_unit(name::String)
+    if startswith(name, '(') && endswith(name, ')')
+        return PMDUnit(String(chop(name; head=1, tail=1)))
+    end
     haskey(KNOWN_UNIT, name) || error("Unknown unit: \"$name\"")
     return KNOWN_UNIT[name]
 end
@@ -422,11 +431,10 @@ end
 Read unit metadata from an HDF5 handle and return a `PMDUnit`.
 """
 function read_unit_h5(h5)
-    sym = String(attrs(h5)["unitSymbol"])
-    haskey(KNOWN_UNIT, sym) && return KNOWN_UNIT[sym]
-    # Fallback: reconstruct from raw attributes
-    return PMDUnit(sym, Float64(attrs(h5)["unitSI"]),
-                   NTuple{7,Float64}(attrs(h5)["unitDimension"]))
+    a = attrs(h5)
+    sym = String(_scalar_attr(get(a, "unitSymbol", "unknown")))
+    return PMDUnit(sym, _scalar_attr(get(a, "unitSI", 1.0)),
+                   NTuple{7,Float64}(a["unitDimension"]))
 end
 
 """
@@ -506,6 +514,15 @@ const PARTICLEGROUP_UNITS = Dict{String, PMDUnit}(
     "n_particle" => _DL,
     "status"     => _DL,
     "id"         => _DL,
+    "ix_branch"  => _DL,
+    "ix_ele"     => _DL,
+    "location"   => _DL,
+    "charge_state" => _DL,
+    "s"          => _M,
+    "p0c"        => _PC,
+    "spin_x"     => PMDUnit("hbar", H_BAR * J_PER_EV, (2., 1., -1., 0., 0., 0., 0.)),
+    "spin_y"     => PMDUnit("hbar", H_BAR * J_PER_EV, (2., 1., -1., 0., 0., 0., 0.)),
+    "spin_z"     => PMDUnit("hbar", H_BAR * J_PER_EV, (2., 1., -1., 0., 0., 0., 0.)),
     "n_alive"    => _DL,
     "n_dead"     => _DL,
 
@@ -590,6 +607,20 @@ for plane in ("x", "y")
     PARTICLEGROUP_UNITS["twiss_gamma_$(plane)"]     = power_unit(_M, -1)
 end
 
+function _covariance_keys(key::AbstractString)
+    operands = chopprefix(key, "cov_")
+    pairs = Tuple{String,String}[]
+    for i in findall(==('_'), operands)
+        left = operands[begin:prevind(operands, i)]
+        right = operands[nextind(operands, i):end]
+        if haskey(PARTICLEGROUP_UNITS, left) && haskey(PARTICLEGROUP_UNITS, right)
+            push!(pairs, (left, right))
+        end
+    end
+    length(pairs) == 1 || throw(ArgumentError("Expected a unique pair of particle quantities in $key"))
+    return only(pairs)
+end
+
 """
     pg_units(key::String) -> PMDUnit
 
@@ -607,9 +638,8 @@ function pg_units(key::String)
 
     # Covariance
     if startswith(key, "cov_")
-        subkeys = split(key[5:end], "_")
-        length(subkeys) == 2 || error("Invalid covariance key format: $key")
-        return PARTICLEGROUP_UNITS[subkeys[1]] * PARTICLEGROUP_UNITS[subkeys[2]]
+        left, right = _covariance_keys(key)
+        return PARTICLEGROUP_UNITS[left] * PARTICLEGROUP_UNITS[right]
     end
 
     # Fields

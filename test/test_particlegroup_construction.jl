@@ -1,9 +1,9 @@
-using AtomicAndPhysicalConstants: Species, massof, chargeof
+using AtomicAndPhysicalConstants: massof
 
 @testset "ParticleGroup Construction" begin
 
     @testset "Constructors" begin
-        @testset "full constructor (11 args)" begin
+        @testset "named columns with explicit IDs" begin
             n = 5
             x  = randn(n)
             px = randn(n) .* 1e6
@@ -17,7 +17,7 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
             sp = Species("electron")
             id = collect(1:n)
 
-            pg = ParticleGroup(x, px, y, py, z, pz, t, status, weight, sp, id)
+            pg = ParticleGroup(; x, px, y, py, z, pz, t, status, weight, species=sp, id)
 
             @test length(pg) == n
             @test pg.x === x
@@ -33,7 +33,7 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
             @test pg.id === id
         end
 
-        @testset "constructor without id (10 args)" begin
+        @testset "named columns with generated IDs" begin
             n = 3
             x  = [0.0, 1.0, 2.0]
             px = [1e6, 2e6, 3e6]
@@ -46,11 +46,23 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
             weight = fill(1e-15, n)
             sp = Species("electron")
 
-            pg = ParticleGroup(x, px, y, py, z, pz, t, status, weight, sp)
+            pg = ParticleGroup(; x, px, y, py, z, pz, t, status, weight, species=sp)
 
             @test length(pg) == n
             @test pg.x == x
             @test pg.id == [1, 2, 3]
+        end
+
+        @testset "column lengths match x" begin
+            v = zeros(2)
+            columns = (; x=v, px=v, y=v, py=v, z=v, pz=v, t=v,
+                       status=[1, 1], weight=ones(2), species=Species("electron"))
+            @test_throws DimensionMismatch ParticleGroup(; columns..., px=[3.0])
+            @test_throws DimensionMismatch ParticleGroup(; columns..., status=[1])
+            @test_throws DimensionMismatch ParticleGroup(; columns..., id=[1])
+            @test_throws DimensionMismatch ParticleGroup(; columns..., extra=Dict(:spin_x => zeros(3)))
+            spin = [0.5, -0.5]
+            @test ParticleGroup(; columns..., extra=Dict(:spin_x => spin)).extra[:spin_x] === spin
         end
 
         @testset "single_particle with defaults" begin
@@ -72,12 +84,12 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
 
         @testset "single_particle with custom values" begin
             pg = single_particle(
-                x=1e-3, px=5e5, y=2e-3, py=-3e5,
+                x=1, px=5e5, y=2e-3, py=-3e5,
                 z=0.01, pz=1e9, t=1e-12,
                 weight=2e-15, status=0, species=Species("proton")
             )
 
-            @test pg.x  == [1e-3]
+            @test pg.x  == [1.0]
             @test pg.px == [5e5]
             @test pg.y  == [2e-3]
             @test pg.py == [-3e5]
@@ -93,12 +105,10 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
             pg64 = single_particle(x=1.0, pz=1e9)
             @test pg64 isa ParticleGroup{Float64,Int64}
 
-            pg32 = ParticleGroup(
-                Float32[0, 1], Float32[1e6, 2e6],
-                Float32[0, 0], Float32[0, 0],
-                Float32[0, 0], Float32[1e9, 1e9],
-                Float32[0, 0], Int32[1, 1],
-                Float32[1e-15, 1e-15], Species("electron")
+            pg32 = ParticleGroup(;
+                x=Float32[0, 1], px=Float32[1e6, 2e6], y=zeros(Float32, 2), py=zeros(Float32, 2),
+                z=zeros(Float32, 2), pz=fill(1f9, 2), t=zeros(Float32, 2), status=Int32[1, 1],
+                weight=fill(1f-15, 2), species=Species("electron")
             )
             @test pg32 isa ParticleGroup{Float32,Int32}
             @test length(pg32) == 2
@@ -106,11 +116,11 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
     end
 
     @testset "Species handling" begin
-        for name in ("electron", "proton")
+        for (name, charge_C) in (("electron", -1.602176634e-19), ("proton", 1.602176634e-19))
             pg = single_particle(species=Species(name))
             @test nameof(pg.species) == name
             @test mass(pg) == massof(Species(name))
-            @test species_charge(pg) == chargeof(Species(name))
+            @test species_charge(pg) == charge_C
         end
     end
 
@@ -130,6 +140,19 @@ using AtomicAndPhysicalConstants: Species, massof, chargeof
             @test length(sub) == 2
             @test sub.x == [1.0, 2.0]
             @test sub.pz == pg.pz[1:2]
+
+            pg.id[2] = 42
+            particle = pg[2]
+            @test particle isa ParticleGroup
+            @test particle.id == [42]
+            @test particle.x == [2.0]
+            particle.x[1] = 5.0
+            @test pg.x[2] == 2.0
+
+            particle_view = view(pg, 1:3)[2]
+            @test particle_view isa ParticleGroupView
+            particle_view.x[1] = 5.0
+            @test pg.x[2] == 5.0
         end
 
         @testset "vector indexing" begin

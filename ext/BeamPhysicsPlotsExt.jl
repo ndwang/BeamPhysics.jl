@@ -3,14 +3,12 @@ module BeamPhysicsPlotsExt
 using Plots
 using BeamPhysics
 using BeamPhysics: pg_units, plottable_array, nice_array, nice_scale_prefix,
-    mathlabel, ptp, limits, in_t_coordinates, slice_statistics
+    mathlabel, ptp, limits, in_t_coordinates, slices, covariance_matrix, momentum, _particle_values
 
 import BeamPhysics: slice_plot, density_plot, marginal_plot, density_and_slice_plot
 import BeamPhysics: fieldmesh_plot, fieldmesh_plot_onaxis
-import BeamPhysics: FieldMesh, coord_vec, mins, maxs, is_pure_magnetic, is_static, pg_units, nice_array
 
 using StatsBase: weights, fit, Histogram
-import StatsBase
 import Statistics
 
 # Default colormaps
@@ -33,14 +31,52 @@ function _sigma_ellipse(sigma_mat2; n=100)
     return x, y
 end
 
+_plot_key(column::Symbol) = string(column)
+_plot_key(f::Function) = string(nameof(f))
+_plot_key(::typeof(momentum)) = "p"
+_plot_key(statistic::Pair) = string(first(statistic))
+_plot_function(f) = f
+_plot_function(statistic::Pair) = last(statistic)
+
+function _slice_plot_data(pg, by, n, slice_statistics)
+    groups = slices(pg; by, n)
+    center = [Statistics.mean(s, by) for s in groups]
+    density = [charge(s) / ptp(s, by) for s in groups]
+    values = map(statistic -> map(_plot_function(statistic), groups), slice_statistics)
+    return center, density, values
+end
+
+function _slice_statistic_axis(slice_statistics, magnitude, tex)
+    keys = map(_plot_key, slice_statistics)
+    units = map(keys) do key
+        try
+            pg_units(key)
+        catch err
+            err isa Union{ErrorException,ArgumentError} || rethrow()
+            nothing
+        end
+    end
+    if any(isnothing, units)
+        return 1, keys, join(keys, ", ")
+    end
+    unit = first(units)
+    all(==(unit), units) || error("Incompatible units: $units")
+    factor, prefix = nice_scale_prefix(magnitude)
+    unit_label = prefix * string(unit)
+    labels = map(key -> mathlabel(key; units=unit_label, tex), keys)
+    return factor, labels, mathlabel(keys...; units=unit_label, tex)
+end
+
 """
-    slice_plot(particle_group, keys...; n_slice=40, slice_key=nothing, xlim=nothing, ylim=nothing, tex=true, kwargs...)
+    slice_plot(particle_group, slice_statistic, more_slice_statistics...; n_slice=40, slice_key=nothing, xlim=nothing, ylim=nothing, tex=true, kwargs...)
 
 Complete slice plotting routine. Will plot the density of the slice key on the right axis.
 
 # Arguments
 - `particle_group`: ParticleGroup object to plot
-- `keys`: Keys to calculate the statistics, e.g. `sigma_x`
+- Slice statistics: pass one or more functions returning one value per slice, optionally as
+  `label => function` pairs. An unrecognized name or label is shown verbatim and disables
+  scaling for all curves on the slice statistics axis.
 - `n_slice`: Number of slices (default: 40)
 - `slice_key`: Dimension to slice in (default: automatically determined)
 - `xlim`: Manual setting of x-axis limits
@@ -50,58 +86,19 @@ Complete slice plotting routine. Will plot the density of the slice key on the r
 # Returns
 - `p`: Plots.Plot object
 """
-function slice_plot(particle_group, keys...; n_slice=40, slice_key=nothing, xlim=nothing, ylim=nothing, tex=true, kwargs...)
-    # Determine slice key if not provided
-    if isnothing(slice_key)
-        if in_t_coordinates(particle_group)
-            slice_key = "z"
-        else
-            slice_key = "t"
-        end
-    end
-
-    # Convert keys to a vector of strings
-    keys_vec = collect(keys)
-    push!(keys_vec, "mean_" * slice_key)
-    push!(keys_vec, "ptp_" * slice_key)
-    push!(keys_vec, "charge")
-
-    # Handle delta prefix
-    has_delta_prefix = false
-    if startswith(slice_key, "delta_")
-        slice_key = slice_key[7:end]
-        has_delta_prefix = true
-    end
-
-    # Get slice data
-    x_key = "mean_" * slice_key
-    slice_dat = slice_statistics(particle_group; keys=keys_vec, n_slice=n_slice, slice_key=slice_key)
-    slice_dat["density"] = slice_dat["charge"] ./ slice_dat["ptp_" * slice_key]
-    y2_key = "density"
-
+function slice_plot(particle_group, slice_statistic, more_slice_statistics...; n_slice=40, slice_key=nothing, xlim=nothing, ylim=nothing, tex=true, kwargs...)
+    by = isnothing(slice_key) ? (in_t_coordinates(particle_group) ? :z : :t) : slice_key
+    slice_statistics = (slice_statistic, more_slice_statistics...)
+    x, density, values = _slice_plot_data(particle_group, by, n_slice, slice_statistics)
+    slice_key = _plot_key(by)
     # X-axis
-    x = slice_dat["mean_" * slice_key]
-    if has_delta_prefix
-        x .-= particle_group["mean_" * slice_key]
-        slice_key = "delta_" * slice_key
-    end
-
     x, f1, p1, xmin, xmax = plottable_array(x; lim=xlim)
     ux = p1 * string(pg_units(slice_key))
 
     # Y-axis
-    ulist = [pg_units(k) for k in keys]
-    uy = ulist[1]
-    if !all(u == uy for u in ulist)
-        error("Incompatible units: $ulist")
-    end
-    uy_str = string(uy)
-
-    ymin = maximum(minimum(slice_dat[k]) for k in keys)
-    ymax = maximum(maximum(slice_dat[k]) for k in keys)
-
-    _, f2, p2, ymin, ymax = plottable_array([ymin, ymax]; lim=ylim)
-    uy_str = p2 * uy_str
+    ymin, ymax = isnothing(ylim) ? (minimum(minimum, values), maximum(maximum, values)) : ylim
+    magnitude = max(abs(ymax - ymin), abs(Statistics.mean((ymin, ymax))))
+    f2, labels, labely = _slice_statistic_axis(slice_statistics, magnitude, tex)
 
     # Calculate plot limits
     plot_xlim = isnothing(xlim) ? (xmin/f1, xmax/f1) : xlim
@@ -111,22 +108,21 @@ function slice_plot(particle_group, keys...; n_slice=40, slice_key=nothing, xlim
     p = plot(; xlim=plot_xlim, ylim=plot_ylim, kwargs...)
 
     # Main curves
-    color = length(keys) == 1 ? :black : nothing
+    color = length(labels) == 1 ? :black : nothing
 
-    for k in keys
-        label = mathlabel(k, units=uy_str, tex=tex)
-        plot!(p, x, slice_dat[k] ./ f2, label=label, color=color)
+    for (label, y) in zip(labels, values)
+        plot!(p, x, f2 == 1 ? y : y ./ f2; label, color)
     end
 
-    if length(keys) > 1
+    if length(labels) > 1
         plot!(p, legend=true)
     end
 
     # Density on right axis
-    y2, _, prey2, _, _ = plottable_array(slice_dat[y2_key]; lim=nothing)
+    y2, _, prey2, _, _ = plottable_array(density; lim=nothing)
 
     # Convert to Amps if possible
-    y2_units = "C/" * string(pg_units(x_key))
+    y2_units = "C/" * string(pg_units(slice_key))
     if y2_units == "C/s"
         y2_units = "A"
     end
@@ -134,8 +130,7 @@ function slice_plot(particle_group, keys...; n_slice=40, slice_key=nothing, xlim
 
     # Labels
     labelx = mathlabel(slice_key, units=ux, tex=tex)
-    labely = mathlabel(keys..., units=uy, tex=tex)
-    labely2 = mathlabel(y2_key, units=y2_units, tex=tex)
+    labely2 = mathlabel("density", units=y2_units, tex=tex)
 
     xlabel!(p, labelx)
     ylabel!(p, labely)
@@ -149,13 +144,13 @@ function slice_plot(particle_group, keys...; n_slice=40, slice_key=nothing, xlim
 end
 
 """
-    density_plot(particle_group, key="x"; bins=nothing, xlim=nothing, tex=true, kwargs...)
+    density_plot(particle_group, key=:x; bins=nothing, xlim=nothing, tex=true, kwargs...)
 
 1D density plot.
 
 # Arguments
 - `particle_group`: ParticleGroup object to plot
-- `key`: Key to plot (default: "x")
+- `key`: Key to plot (default: :x)
 - `bins`: Number of bins (default: automatically determined)
 - `xlim`: Manual setting of x-axis limits
 - `tex`: Use TEX for labels (default: true)
@@ -163,20 +158,20 @@ end
 # Returns
 - `p`: Plots.Plot object
 """
-function density_plot(particle_group, key="x"; bins=nothing, xlim=nothing, tex=true, kwargs...)
+function density_plot(particle_group, key=:x; bins=nothing, xlim=nothing, tex=true, kwargs...)
     if isnothing(bins)
         n = length(particle_group)
-        bins = Int(sqrt(n/4))
+        bins = max(1, floor(Int, sqrt(n/4)))
     end
 
     # Scale to nice units
-    x, f1, p1, xmin, xmax = plottable_array(particle_group[key]; lim=xlim)
-    w = particle_group["weight"]
-    u1 = string(pg_units(key))
+    x, f1, p1, xmin, xmax = plottable_array(_particle_values(particle_group, key); lim=xlim)
+    w = particle_group.weight
+    u1 = string(pg_units(_plot_key(key)))
     ux = p1 * u1
 
     # Create label
-    labelx = mathlabel(key, units=ux, tex=tex)
+    labelx = mathlabel(_plot_key(key), units=ux, tex=tex)
 
     # Create histogram
     hist = fit(Histogram, x, weights(w), nbins=bins)
@@ -201,14 +196,14 @@ function density_plot(particle_group, key="x"; bins=nothing, xlim=nothing, tex=t
 end
 
 """
-    marginal_plot(particle_group, key1="t", key2="p"; bins=nothing, xlim=nothing, ylim=nothing, tex=true, ellipse=false, kwargs...)
+    marginal_plot(particle_group, key1=:t, key2=momentum; bins=nothing, xlim=nothing, ylim=nothing, tex=true, ellipse=false, kwargs...)
 
 Density plot and projections.
 
 # Arguments
 - `particle_group`: ParticleGroup object to plot
-- `key1`: Key for x-axis (default: "t")
-- `key2`: Key for y-axis (default: "p")
+- `key1`: Key for x-axis (default: :t)
+- `key2`: Key for y-axis (default: momentum)
 - `bins`: Number of bins (default: automatically determined)
 - `xlim`: Manual setting of x-axis limits
 - `ylim`: Manual setting of y-axis limits
@@ -218,15 +213,15 @@ Density plot and projections.
 # Returns
 - `p`: Plots.Plot object
 """
-function marginal_plot(particle_group, key1="t", key2="p"; bins=nothing, xlim=nothing, ylim=nothing, tex=true, ellipse=false, kwargs...)
+function marginal_plot(particle_group, key1=:t, key2=momentum; bins=nothing, xlim=nothing, ylim=nothing, tex=true, ellipse=false, kwargs...)
     if isnothing(bins)
         n = length(particle_group)
-        bins = Int(sqrt(n/4))
+        bins = max(1, floor(Int, sqrt(n/4)))
     end
 
     # Get data
-    x = particle_group[key1]
-    y = particle_group[key2]
+    x = _particle_values(particle_group, key1)
+    y = _particle_values(particle_group, key2)
 
     if length(x) == 1
         bins = 100
@@ -252,16 +247,16 @@ function marginal_plot(particle_group, key1="t", key2="p"; bins=nothing, xlim=no
     # Scale to nice units
     x, f1, p1, xmin, xmax = plottable_array(x; lim=xlim)
     y, f2, p2, ymin, ymax = plottable_array(y; lim=ylim)
-    w = particle_group["weight"]
+    w = particle_group.weight
 
-    u1 = string(pg_units(key1))
-    u2 = string(pg_units(key2))
+    u1 = string(pg_units(_plot_key(key1)))
+    u2 = string(pg_units(_plot_key(key2)))
     ux = p1 * u1
     uy = p2 * u2
 
     # Create labels
-    labelx = mathlabel(key1, units=ux, tex=tex)
-    labely = mathlabel(key2, units=uy, tex=tex)
+    labelx = mathlabel(_plot_key(key1), units=ux, tex=tex)
+    labely = mathlabel(_plot_key(key2), units=uy, tex=tex)
 
     # Calculate plot limits
     plot_xlim = isnothing(xlim) ? (xmin/f1, xmax/f1) : xlim
@@ -288,7 +283,7 @@ function marginal_plot(particle_group, key1="t", key2="p"; bins=nothing, xlim=no
 
     # Add ellipse if requested
     if ellipse
-        sigma_mat2 = StatsBase.cov(particle_group, key1, key2)
+        sigma_mat2 = covariance_matrix(particle_group, key1, key2)
         x_ellipse, y_ellipse = _sigma_ellipse(sigma_mat2)
         x_ellipse .+= Statistics.mean(particle_group, key1)
         y_ellipse .+= Statistics.mean(particle_group, key2)
@@ -332,15 +327,15 @@ function marginal_plot(particle_group, key1="t", key2="p"; bins=nothing, xlim=no
 end
 
 """
-    density_and_slice_plot(particle_group, key1="t", key2="p"; stat_keys=["norm_emit_x", "norm_emit_y"], bins=100, n_slice=30, tex=true)
+    density_and_slice_plot(particle_group, x_key, y_key, slice_statistic, more_slice_statistics...; bins=100, n_slice=30, tex=true)
 
-Combined density and slice plot.
+Plot a charge-weighted heatmap of two particle coordinates. Slice along `x_key`
+and overlay each slice statistic on the right axis.
 
 # Arguments
 - `particle_group`: ParticleGroup object to plot
-- `key1`: Key for x-axis (default: "t")
-- `key2`: Key for y-axis (default: "p")
-- `stat_keys`: Statistics keys to plot (default: ["norm_emit_x", "norm_emit_y"])
+- `x_key`, `y_key`: horizontal and vertical heatmap coordinates, e.g. `:t` and `energy`.
+- Slice statistics: pass one or more functions or `label => function` pairs, as in [`slice_plot`](@ref).
 - `bins`: Number of bins (default: 100)
 - `n_slice`: Number of slices (default: 30)
 - `tex`: Use TEX for labels (default: true)
@@ -348,20 +343,20 @@ Combined density and slice plot.
 # Returns
 - `p`: Plots.Plot object
 """
-function density_and_slice_plot(particle_group, key1="t", key2="p"; stat_keys=["norm_emit_x", "norm_emit_y"], bins=100, n_slice=30, tex=true)
+function density_and_slice_plot(particle_group, x_key, y_key, slice_statistic, more_slice_statistics...; bins=100, n_slice=30, tex=true)
     # Scale to nice units
-    x, f1, p1, xmin, xmax = plottable_array(particle_group[key1])
-    y, f2, p2, ymin, ymax = plottable_array(particle_group[key2])
-    w = particle_group["weight"]
+    x, f1, p1, xmin, xmax = plottable_array(_particle_values(particle_group, x_key))
+    y, f2, p2, ymin, ymax = plottable_array(_particle_values(particle_group, y_key))
+    w = particle_group.weight
 
-    u1 = string(pg_units(key1))
-    u2 = string(pg_units(key2))
+    u1 = string(pg_units(_plot_key(x_key)))
+    u2 = string(pg_units(_plot_key(y_key)))
     ux = p1 * u1
     uy = p2 * u2
 
     # Create labels
-    labelx = mathlabel(key1, units=ux, tex=tex)
-    labely = mathlabel(key2, units=uy, tex=tex)
+    labelx = mathlabel(_plot_key(x_key), units=ux, tex=tex)
+    labely = mathlabel(_plot_key(y_key), units=uy, tex=tex)
 
     # Create plot
     p = plot()
@@ -373,40 +368,24 @@ function density_and_slice_plot(particle_group, key1="t", key2="p"; stat_keys=["
     H = fit(Histogram, (x, y), weights(w), nbins=bins)
     heatmap!(p, H.edges[1], H.edges[2], H.weights', color=CMAP0, clims=(1e-16, Inf))
 
-    # Get slice data
-    slice_dat = slice_statistics(
-        particle_group,
-        n_slice=n_slice,
-        slice_key=key1,
-        keys=vcat(stat_keys, ["ptp_" * key1, "mean_" * key1, "charge"])
-    )
-
-    slice_dat["density"] = slice_dat["charge"] ./ slice_dat["ptp_" * key1]
+    slice_statistics = (slice_statistic, more_slice_statistics...)
+    centers, density, values = _slice_plot_data(particle_group, x_key, n_slice, slice_statistics)
 
     # Add slice statistics
     p2 = twinx(p)
-    x2 = slice_dat["mean_" * key1] ./ f1
-    ulist = [pg_units(k) for k in stat_keys]
+    x2 = centers ./ f1
+    max2 = maximum(ptp, values)
+    f3, labels, labely2 = _slice_statistic_axis(slice_statistics, max2, tex)
 
-    max2 = maximum(ptp(slice_dat[k]) for k in stat_keys)
-    f3, p3 = nice_scale_prefix(max2)
-
-    u2 = ulist[1]
-    @assert all(u == u2 for u in ulist)
-    u2 = p3 * string(u2)
-    labely2 = mathlabel(stat_keys..., units=u2, tex=tex)
-
-    for k in stat_keys
-        label = mathlabel(k, units=u2, tex=tex)
-        plot!(p2, x2, slice_dat[k] ./ f3, label=label)
+    for (label, y) in zip(labels, values)
+        plot!(p2, x2, f3 == 1 ? y : y ./ f3; label)
     end
 
     plot!(p2, legend=true)
     ylabel!(p2, labely2)
 
     # Add density
-    y2 = slice_dat["density"]
-    y2 = y2 .* max2 ./ maximum(y2) ./ f3 ./ 2
+    y2 = density .* max2 ./ maximum(density) ./ f3 ./ 2
     plot!(p2, x2, y2, fillrange=0, fillalpha=0.2, color=:gray, w=0)
     return p
 end
@@ -414,20 +393,31 @@ end
 
 # ── FieldMesh plotting ─────────────────────────────────────────────────────
 
+function _field_label(component, prefix, transform=nothing)
+    name = string(component)
+    label = mathlabel(name; units=prefix * string(pg_units(name)))
+    transform === real && return "Re " * label
+    transform === imag && return "Im " * label
+    transform === abs && return "abs " * label
+    return label
+end
+
 """
-    fieldmesh_plot(fm::FieldMesh; component=nothing, mirror=false, cmap=:plasma, kwargs...)
+    fieldmesh_plot(fm::FieldMesh; component, transform=real, mirror=false, cmap=:plasma, kwargs...)
 
 2D heatmap of a FieldMesh field component.
 
-For cylindrical geometry, plots the (r, z) plane at theta=0. Z is on the x-axis,
+For cylindrical geometry, plots the (r, z) plane at the first theta sample. Z is on the x-axis,
 r on the y-axis (convention for accelerators).
 
-For rectangular geometry, plots the (x, z) plane at y=0 by default. Pass `y=value`
-to select a different slice value.
+For rectangular geometry, plots the (x, z) plane at y=0 by default. Pass
+`x=value`, `y=value`, or `z=value` to interpolate at a coordinate within the grid.
 
 # Arguments
-- `component`: Field component to plot (e.g. `"Bz"`, `"B"`, `"Ez"`).
-  Defaults to `"B"` for pure magnetic, `"E"` otherwise.
+- `component`: A native component such as `:Bz` or `:Ez`, or the vector magnitude
+  `:B` or `:E`. Defaults to `:B` for a purely magnetic map and `:E` otherwise.
+- `transform`: Apply `real` (default), `imag`, or `abs` to the field samples
+  before interpolating a slice.
 - `mirror`: For cylindrical only. If `true`, mirrors data to show negative-r side.
   `Br` and `Er` components are sign-flipped on the mirrored side.
 - `cmap`: Colormap (default `:plasma`)
@@ -437,45 +427,44 @@ to select a different slice value.
 `Plots.Plot`
 """
 function fieldmesh_plot(fm::FieldMesh;
-    component::Union{String, Nothing} = nothing,
+    component::Symbol = is_pure_magnetic(fm) ? :B : :E,
+    transform = real,
     mirror::Bool = false,
     cmap = :plasma,
     kwargs...
 )
-    if isnothing(component)
-        component = is_pure_magnetic(fm) ? "B" : "E"
-    end
+    transform in (real, imag, abs) || throw(ArgumentError("transform must be real, imag, or abs"))
+    values = component in (:E, :B) ? field_magnitude(fm, component) : BeamPhysics._field_component(fm, component)
 
     if fm.geometry == "cylindrical"
-        return _fieldmesh_plot_cylindrical(fm, component; mirror=mirror, cmap=cmap, kwargs...)
+        return _fieldmesh_plot_cylindrical(fm, component, values, transform; mirror, cmap, kwargs...)
     elseif fm.geometry == "rectangular"
-        return _fieldmesh_plot_rectangular(fm, component; cmap=cmap, kwargs...)
+        return _fieldmesh_plot_rectangular(fm, component, values, transform; cmap, kwargs...)
     else
         throw(ArgumentError("Unsupported geometry: $(fm.geometry)"))
     end
 end
 
-function _fieldmesh_plot_cylindrical(fm::FieldMesh, component::String;
+function _fieldmesh_plot_cylindrical(fm::FieldMesh, component, values, transform;
     mirror::Bool = false, cmap = :plasma, kwargs...)
 
-    r = coord_vec(fm, "r")
-    z = coord_vec(fm, "z")
+    r = coord_vec(fm, :r)
+    z = coord_vec(fm, :z)
 
-    dat = real.(fm[component][:, 1, :])   # shape (nr, nz), real part for display
+    dat = transform.(@view values[:, 1, :])
 
     if mirror
         if r[1] != 0.0
             throw(ArgumentError("mirror=true only available when r=0 is at grid origin"))
         end
         # Sign convention: radial components flip sign, axial/magnitude do not
-        sign = (component in ("Br", "Er")) ? -1 : 1
+        sign = component in (:Br, :Er) && transform !== abs ? -1 : 1
         dat = vcat(sign .* reverse(dat; dims=1), dat)
         r = vcat(-reverse(r), r)
     end
 
-    u = pg_units(component)
     dat_scaled, fac, prefix = nice_array(dat)
-    clabel = mathlabel(component; units=prefix * string(u))
+    clabel = _field_label(component, prefix, transform === real && eltype(values) <: Real ? nothing : transform)
     xlabel = "\$z\$ (m)"
     ylabel = "\$r\$ (m)"
 
@@ -484,46 +473,40 @@ function _fieldmesh_plot_cylindrical(fm::FieldMesh, component::String;
         color=cmap, kwargs...)
 end
 
-function _fieldmesh_plot_rectangular(fm::FieldMesh, component::String;
+function _fieldmesh_plot_rectangular(fm::FieldMesh, component, values, transform;
     cmap = :plasma, kwargs...)
 
     # Pop slice coordinate from kwargs; default to y=0
     kw = Dict(kwargs)
-    slice_axis, slice_val = "y", 0.0
+    slice_axis, slice_val = :y, 0.0
     for ax in fm.axis_labels
-        if haskey(kw, Symbol(ax))
+        if haskey(kw, ax)
             slice_axis = ax
-            slice_val = Float64(pop!(kw, Symbol(ax)))
+            slice_val = Float64(pop!(kw, ax))
             break
         end
     end
 
-    x = coord_vec(fm, "x")
-    y = coord_vec(fm, "y")
-    z = coord_vec(fm, "z")
+    x, y, z = coord_vecs(fm)
 
-    dat3d = real.(fm[component])   # (nx, ny, nz)
+    field = BeamPhysics.interpolator(fm, transform.(values))
 
-    if slice_axis == "y"
-        iy = argmin(abs.(y .- slice_val))
-        dat = dat3d[:, iy, :]      # (nx, nz)
+    if slice_axis == :y
+        dat = [field(xi, slice_val, zi) for xi in x, zi in z]
         hax, vax = z, x
         xlabel, ylabel = "\$z\$ (m)", "\$x\$ (m)"
-    elseif slice_axis == "x"
-        ix = argmin(abs.(x .- slice_val))
-        dat = dat3d[ix, :, :]      # (ny, nz)
+    elseif slice_axis == :x
+        dat = [field(slice_val, yi, zi) for yi in y, zi in z]
         hax, vax = z, y
         xlabel, ylabel = "\$z\$ (m)", "\$y\$ (m)"
     else  # z
-        iz = argmin(abs.(z .- slice_val))
-        dat = dat3d[:, :, iz]      # (nx, ny)
+        dat = [field(xi, yi, slice_val) for yi in y, xi in x]
         hax, vax = x, y
         xlabel, ylabel = "\$x\$ (m)", "\$y\$ (m)"
     end
 
-    u = pg_units(component)
     dat_scaled, fac, prefix = nice_array(dat)
-    clabel = mathlabel(component; units=prefix * string(u))
+    clabel = _field_label(component, prefix, transform === real && eltype(values) <: Real ? nothing : transform)
 
     return heatmap(hax, vax, dat_scaled;
         xlabel=xlabel, ylabel=ylabel, colorbar_title=clabel,
@@ -537,6 +520,7 @@ end
 
 For cylindrical geometry, plots `Bz` and/or `Ez` at r=0.
 For rectangular geometry, plots all present field components along z at x=y=0.
+RF profiles show their nonzero real and imaginary quadratures.
 
 # Arguments
 - `kwargs...`: Forwarded to `Plots.plot`
@@ -545,69 +529,47 @@ For rectangular geometry, plots all present field components along z at x=y=0.
 `Plots.Plot`
 """
 function fieldmesh_plot_onaxis(fm::FieldMesh; kwargs...)
-    if fm.geometry == "cylindrical"
-        return _fieldmesh_onaxis_cylindrical(fm; kwargs...)
-    elseif fm.geometry == "rectangular"
-        return _fieldmesh_onaxis_rectangular(fm; kwargs...)
-    else
-        throw(ArgumentError("Unsupported geometry: $(fm.geometry)"))
-    end
-end
-
-function _fieldmesh_onaxis_cylindrical(fm::FieldMesh; kwargs...)
-    z = coord_vec(fm, "z")
-    has_Ez = haskey(fm.components, "electricField/z")
-    has_Bz = haskey(fm.components, "magneticField/z")
-
+    cylindrical = fm.geometry == "cylindrical"
+    components = cylindrical ? (:Ez, :Bz) : (:Ex, :Ey, :Ez, :Bx, :By, :Bz)
+    # The cylindrical axis uses r=0 at the map's first theta sample.
+    second_coord = cylindrical ? fm.grid_origin[2] : 0.0
+    z = coord_vec(fm, :z)
     p = plot(; xlabel="\$z\$ (m)", kwargs...)
-
-    if has_Ez
-        Ez0 = fm["Ez"][1, 1, :]
-        Ez_scaled, fac, prefix = nice_array(Ez0)
-        plot!(p, z, Ez_scaled;
-            label=mathlabel("Ez"; units=prefix * string(pg_units("Ez"))),
-            color=:black)
-    end
-    if has_Bz
-        Bz0 = fm["Bz"][1, 1, :]
-        Bz_scaled, fac, prefix = nice_array(Bz0)
-        if has_Ez
-            p2 = twinx(p)
-            plot!(p2, z, Bz_scaled;
-                label=mathlabel("Bz"; units=prefix * string(pg_units("Bz"))),
-                color=:blue, ylabel=mathlabel("Bz"; units=prefix * string(pg_units("Bz"))))
+    plotted_electric = false
+    for component in components
+        haskey(fm.components, component) || continue
+        field = BeamPhysics.interpolator(fm, component)
+        values = [field(0, second_coord, zi) for zi in z]
+        all(iszero, values) && continue
+        if cylindrical
+            axis = component === :Bz && plotted_electric ? twinx(p) : p
+            color = component === :Bz ? :blue : :black
+            _plot_field_profile!(axis, z, values, component; rf=eltype(values) <: Complex, color, label_axis=true)
+            plotted_electric = component === :Ez
         else
-            plot!(p, z, Bz_scaled;
-                label=mathlabel("Bz"; units=prefix * string(pg_units("Bz"))),
-                color=:blue,
-                ylabel=mathlabel("Bz"; units=prefix * string(pg_units("Bz"))))
+            _plot_field_profile!(p, z, values, component; rf=eltype(values) <: Complex)
         end
     end
-
     return p
 end
 
-function _fieldmesh_onaxis_rectangular(fm::FieldMesh; kwargs...)
-    z = coord_vec(fm, "z")
-    x = coord_vec(fm, "x")
-    y = coord_vec(fm, "y")
-    ix = argmin(abs.(x))
-    iy = argmin(abs.(y))
-
-    p = plot(; xlabel="\$z\$ (m)", kwargs...)
-
-    field_keys = [("electricField/x", "Ex"), ("electricField/y", "Ey"), ("electricField/z", "Ez"),
-                  ("magneticField/x", "Bx"), ("magneticField/y", "By"), ("magneticField/z", "Bz")]
-
-    for (comp, alias) in field_keys
-        haskey(fm.components, comp) || continue
-        fdat = fm[alias][ix, iy, :]
-        all(iszero, fdat) && continue
-        f_scaled, fac, prefix = nice_array(fdat)
-        plot!(p, z, f_scaled;
-            label=mathlabel(alias; units=prefix * string(pg_units(alias))))
+function _plot_field_profile!(p, z, values, component; rf, color=:auto, label_axis=false)
+    re = real.(values)
+    if rf
+        im_part = imag.(values)
+        factor, prefix = nice_scale_prefix(maximum(abs, values))
+        if any(!iszero, re) || all(iszero, im_part)
+            plot!(p, z, re ./ factor; label=_field_label(component, prefix, real), color)
+        end
+        if any(!iszero, im_part)
+            plot!(p, z, im_part ./ factor; label=_field_label(component, prefix, imag),
+                  color, linestyle=:dash)
+        end
+    else
+        scaled, _, prefix = nice_array(re)
+        plot!(p, z, scaled; label=_field_label(component, prefix), color)
     end
-
+    label_axis && ylabel!(p, _field_label(component, prefix))
     return p
 end
 

@@ -137,6 +137,16 @@ end
 
     # Division by identity
     @test (m / KNOWN_UNIT[""]) === m
+
+    # HDF5 records with no unitSymbol share the label "unknown".
+    length_unit = PMDUnit("unknown", 1.0, "length")
+    time_unit = PMDUnit("unknown", 1.0, "time")
+    @test length_unit / time_unit == PMDUnit("unknown/unknown", 1.0, "velocity")
+    @test m / vel == PMDUnit("m/(m/s)", 1.0, "time")
+    @test PMDUnit(string(m / vel)) == m / vel
+    @test PMDUnit(string(m / (s * s))) == m / (s * s)
+    @test KNOWN_UNIT[""] / s == PMDUnit("1/s")
+    @test KNOWN_UNIT["eV"] / KNOWN_UNIT["C"] == PMDUnit("eV/C", KNOWN_UNIT["eV"].scale, "electric_potential")
 end
 
 @testset "power_unit" begin
@@ -445,7 +455,7 @@ end
     @test pg_units("delta_pz").dims == pg_units("pz").dims
 end
 
-@testset "pg_units — covariance" begin
+@testset "Covariance units and labels" begin
     u = pg_units("cov_x_px")
     @test u.symbol == "m*eV/c"
     @test u.dims   == KNOWN_UNIT["m"].dims .+ KNOWN_UNIT["eV/c"].dims
@@ -453,6 +463,13 @@ end
     u2 = pg_units("cov_x_x")
     @test u2.symbol == "(m)^2"
     @test u2.dims   == (2., 0., 0., 0., 0., 0., 0.)
+
+    @test pg_units("cov_x_beta_x") == pg_units("x")
+    @test texlabel("cov_x_beta_x") == raw"\left<x, \beta_x\right>"
+    @test is_identity(pg_units("cov_beta_x_beta_y"))
+    @test texlabel("cov_beta_x_beta_y") == raw"\left<\beta_x, \beta_y\right>"
+    @test_throws ArgumentError pg_units("cov_x_beta_unknown")
+    @test_throws ArgumentError texlabel("cov_x_beta_unknown")
 end
 
 @testset "pg_units — special keys" begin
@@ -477,27 +494,4 @@ end
 
 @testset "pg_units — error on unknown key" begin
     @test_throws ErrorException pg_units("totally_unknown_key")
-end
-
-# ── Full ParticleGroup HDF5 round-trip ─────────────────────────────────────
-
-@testset "ParticleGroup HDF5 round-trip" begin
-    pg = single_particle(x=1e-3, px=1e6, y=2e-3, py=-5e5,
-                         z=0.01, pz=1e9, t=1e-12, weight=1e-15)
-    tmpfile = tempname() * ".h5"
-    try
-        write_particle_group(tmpfile, pg)
-        pg2 = ParticleGroup(tmpfile)
-        @test length(pg2) == 1
-        @test pg2.x  ≈ pg.x   rtol=1e-12
-        @test pg2.px ≈ pg.px  rtol=1e-12
-        @test pg2.y  ≈ pg.y   rtol=1e-12
-        @test pg2.py ≈ pg.py  rtol=1e-12
-        @test pg2.z  ≈ pg.z   rtol=1e-12
-        @test pg2.pz ≈ pg.pz  rtol=1e-12
-        @test pg2.t  ≈ pg.t   rtol=1e-12
-        @test pg2.weight ≈ pg.weight rtol=1e-12
-    finally
-        rm(tmpfile; force=true)
-    end
 end

@@ -2,13 +2,11 @@ module BeamPhysics
 
 # External dependencies
 using HDF5
-using StatsBase: weights, fit, Histogram
+import Interpolations
+using StatsBase: weights
 using LinearAlgebra: det
-using AtomicAndPhysicalConstants: Species, massof, chargeof, C_LIGHT, E_CHARGE
-import Statistics
-import Statistics: mean, std
-import StatsBase
-import StatsBase: cov
+using AtomicAndPhysicalConstants: Species, massof, chargeof, C_LIGHT, EV_PER_J, J_PER_EV, H_BAR
+import Statistics: mean, std, cov
 
 # Include all source files in dependency order
 include("units.jl")
@@ -21,12 +19,13 @@ include("labels.jl")
 include("plotting.jl")
 
 # Export key types and constructors
-export ParticleGroup, ParticleGroupView, single_particle
+export Species, ParticleGroup, ParticleGroupView, single_particle
 export FieldMesh, write_fieldmesh
+export interpolator, interpolate
 export axis_index, mins, maxs, deltas, coord_vec, coord_vecs
-export scale, phase, factor, frequency
+export frequency, field_magnitude
 export is_static, is_pure_electric, is_pure_magnetic
-export scaled_component, set_min!, set_max!
+export set_min!, set_max!
 export dx, dy, dz, dr, dtheta
 export xmin, xmax, ymin, ymax, zmin, zmax, rmin, rmax, thetamin, thetamax
 
@@ -43,11 +42,11 @@ export set_charge!, average_current
 export norm_emit_calc, twiss_calc, twiss_dispersion, twiss
 export A_mat_calc, A_inverse_mat_calc, amplitude_calc
 export particle_amplitude, normalized_particle_coordinate
-export slice_statistics, delta, ptp
+export mean, std, cov, covariance_matrix, delta, ptp
 
 # Coordinates & operations
 export in_z_coordinates, in_t_coordinates
-export drift!, drift_to_t!, drift_to_z!, split_particles
+export drift!, drift_to_t!, drift_to_z!, slices
 
 # I/O
 export particle_paths, field_paths, load_field_attrs

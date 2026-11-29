@@ -1,72 +1,166 @@
-"""
-FieldMesh: openPMD-beamphysics External Field Mesh data structure.
-
-Represents gridded electromagnetic field data in rectangular or cylindrical geometry,
-following the openPMD-beamphysics standard.
-"""
-
 # ── Geometry helpers ──────────────────────────────────────────────────────
 
-const AXIS_LABELS_FROM_GEOMETRY = Dict{String, NTuple{3, String}}(
-    "rectangular" => ("x", "y", "z"),
-    "cylindrical" => ("r", "theta", "z"),
+const AXIS_LABELS_FROM_GEOMETRY = Dict(
+    "rectangular" => (:x, :y, :z),
+    "cylindrical" => (:r, :theta, :z),
 )
 
-# ── FieldMesh struct ──────────────────────────────────────────────────────
+function _native_components(geometry)
+    geometry == "rectangular" && return (:Ex, :Ey, :Ez, :Bx, :By, :Bz)
+    geometry == "cylindrical" && return (:Er, :Etheta, :Ez, :Br, :Btheta, :Bz)
+    throw(ArgumentError("Unknown field geometry: $geometry"))
+end
 
 """
-    FieldMesh
+    FieldMesh(filename::AbstractString)
+    FieldMesh(group::HDF5.Group)
+    FieldMesh(; geometry, grid_origin, grid_spacing, grid_size, components,
+              ele_anchor_pt, harmonic, fundamental_frequency, field_scale=1.0,
+              rf_phase=0.0, component_units=Dict(), metadata=Dict())
 
-Gridded electromagnetic field data in openPMD-beamphysics format.
+A rectangular (`x, y, z`) or cylindrical (`r, theta, z`) grid of physical
+electric (V/m) and magnetic (T) field samples. The grid origin, spacing,
+and size follow the native axis order. Spatial coordinates are in metres and
+the azimuth is in radians. The harmonic and fundamental frequency (Hz) define
+the operating frequency.
 
-# Fields
-- `geometry`: `"rectangular"` or `"cylindrical"`
-- `axis_labels`: e.g. `("r", "theta", "z")`
-- `grid_origin`: physical coordinate of grid origin
-- `grid_spacing`: spacing per axis
-- `grid_size`: number of grid points per axis
-- `ele_anchor_pt`: element anchor point (`"beginning"`, `"center"`, `"end"`)
-- `harmonic`: 0 for static, >0 for RF
-- `fundamental_frequency`: in Hz
-- `rf_phase`: RF phase in units of 2π (openPMD `RFphase`)
-- `field_scale`: overall field scale factor
-- `components`: Dict mapping openPMD names (e.g. `"magneticField/z"`) to 3D arrays
+Access native components as properties, for example `fm.Bz` or `fm.Etheta`.
+These are writable physical-field views of the unscaled arrays in `fm.components`.
+Set `fm.field_scale` to change the overall amplitude and `fm.rf_phase` to
+change phase in turns. Edit `fm.components[:Bz]` to change the underlying profile,
+including while the scale is zero. Omitted native components read as zero.
+Constructor arrays use SI units by default. Use `component_units` to specify
+the units of stored samples.
 
-# Constructors
-- `FieldMesh(filename::String)` — from HDF5 file
-- `FieldMesh(h5::HDF5.Group)` — from open HDF5 group
-- Keyword constructor for programmatic creation
-
-# Examples
 ```julia
 fm = FieldMesh("solenoid.h5")
-fm.geometry        # "cylindrical"
-fm["Bz"]           # scaled Bz component
-coord_vec(fm, "z") # z coordinate vector
+fm.Bz               # physical longitudinal magnetic field [T]
+coord_vec(fm, :z)   # grid coordinates [m]
 ```
 """
 mutable struct FieldMesh
-    geometry::String
-    axis_labels::NTuple{3, String}
+    const geometry::String
+    const axis_labels::NTuple{3, Symbol}
     grid_origin::NTuple{3, Float64}
     grid_spacing::NTuple{3, Float64}
-    grid_size::NTuple{3, Int}
+    const grid_size::NTuple{3, Int}
     ele_anchor_pt::String
     harmonic::Int
     fundamental_frequency::Float64
-    rf_phase::Float64
     field_scale::Float64
-    components::Dict{String, Array{Float64, 3}}
+    rf_phase::Float64
+    const components::Dict{Symbol, Array{<:Number, 3}}
+    const component_units::Dict{Symbol, PMDUnit}
+    const metadata::Dict{String, Any}
+
+    function FieldMesh(; geometry, grid_origin, grid_spacing, grid_size, components,
+                       ele_anchor_pt, harmonic, fundamental_frequency, metadata=Dict{String,Any}(),
+                       field_scale=get(metadata, "fieldScale", 1.0), rf_phase=get(metadata, "RFphase", 0.0),
+                       component_units=Dict{Symbol,PMDUnit}())
+        _check_field_components(geometry, grid_size, components, component_units)
+        profiles = Dict{Symbol, Array{<:Number,3}}()
+        for (name, data) in components
+            # Physical writes can be fractional, and RF writes can change either quadrature.
+            T = float(eltype(data))
+            sample_type = iszero(harmonic) ? T : complex(T)
+            profiles[name] = convert(Array{sample_type,3}, data)
+        end
+        file_attrs = merge(Dict{String,Any}("gridLowerBound" => [0, 0, 0]), metadata)
+        delete!(file_attrs, "fieldScale")
+        delete!(file_attrs, "RFphase")
+        return new(geometry, AXIS_LABELS_FROM_GEOMETRY[geometry], grid_origin, grid_spacing,
+                   grid_size, ele_anchor_pt, harmonic, fundamental_frequency, field_scale, rf_phase,
+                   profiles, component_units, file_attrs)
+    end
 end
+
+function _check_field_components(geometry, grid_size, components, component_units)
+    native = _native_components(geometry)
+    for (name, data) in components
+        name in native || throw(ArgumentError("$name is not a native $geometry field component"))
+        size(data) == grid_size || throw(DimensionMismatch("$name has size $(size(data)); expected $grid_size"))
+    end
+    for (name, unit) in component_units
+        name in native || throw(ArgumentError("$(repr(name)) is not a native $geometry field component"))
+        unit.dims == pg_units(String(name)).dims ||
+            throw(ArgumentError("$name has incompatible unitDimension $(unit.dims)"))
+    end
+end
+
+struct PhysicalFieldView{T,A} <: AbstractArray{T,3}
+    mesh::FieldMesh
+    component::Symbol
+    samples::A
+end
+
+Base.size(v::PhysicalFieldView) = v.mesh.grid_size
+Base.IndexStyle(::Type{<:PhysicalFieldView}) = IndexLinear()
+_samples(v::PhysicalFieldView) = v.samples
+_samples(v::PhysicalFieldView{T,Nothing}) where {T} = get(v.mesh.components, v.component, nothing)
+function _field_gain(v::PhysicalFieldView{T}) where {T}
+    unit = get(v.mesh.component_units, v.component, nothing)
+    scale = v.mesh.field_scale * (isnothing(unit) ? 1.0 : unit.scale)
+    phase = v.mesh.rf_phase
+    iszero(phase) && return scale
+    # A retained real view of a static map continues to give the in-phase field.
+    return T <: Real ? scale * cospi(2 * phase) : scale * cispi(-2 * phase)
+end
+
+@inline function Base.getindex(v::PhysicalFieldView{T}, i::Int) where {T}
+    @boundscheck checkbounds(v, i)
+    samples = _samples(v)
+    isnothing(samples) && return zero(eltype(v))
+    value = @inbounds samples[i]
+    profile = is_static(v.mesh) ? real(value) : value
+    return convert(T, _field_gain(v) * profile)
+end
+
+function Base.setindex!(v::PhysicalFieldView, value, i::Int)
+    @boundscheck checkbounds(v, i)
+    gain = _field_gain(v)
+    if iszero(gain)
+        iszero(value) && return value
+        throw(ArgumentError("Set a nonzero field scale before writing a nonzero physical field, or edit fm.components directly"))
+    end
+    samples = _samples(v)
+    if isnothing(samples)
+        iszero(value) && return value
+        samples = v.mesh.components[v.component] =
+            zeros(is_static(v.mesh) ? Float64 : ComplexF64, size(v))
+    end
+    sample = value / gain
+    if is_static(v.mesh) && eltype(samples) <: Complex
+        # Static files can store a complex record. Only its real channel is physical.
+        sample = complex(convert(real(eltype(samples)), sample), imag(samples[i]))
+    end
+    samples[i] = sample
+    return value
+end
+
+function _field_component(fm::FieldMesh, name::Symbol)
+    name in _native_components(fm.geometry) ||
+        throw(ArgumentError("$name is not a native $(fm.geometry) field component"))
+    samples = get(fm.components, name, nothing)
+    T = is_static(fm) && iszero(fm.rf_phase) ? Float64 : ComplexF64
+    return PhysicalFieldView{T,typeof(samples)}(fm, name, samples)
+end
+
+function Base.getproperty(fm::FieldMesh, name::Symbol)
+    hasfield(FieldMesh, name) && return getfield(fm, name)
+    return _field_component(fm, name)
+end
+
+Base.propertynames(fm::FieldMesh, private::Bool=false) =
+    (fieldnames(FieldMesh)..., _native_components(fm.geometry)...)
 
 # ── Constructors ──────────────────────────────────────────────────────────
 
 """
-    FieldMesh(filename::String)
+    FieldMesh(filename::AbstractString)
 
 Load a FieldMesh from an openPMD-beamphysics HDF5 file.
 """
-function FieldMesh(filename::String)
+function FieldMesh(filename::AbstractString)
     h5open(filename, "r") do h5
         fp = field_paths(h5)
         isempty(fp) && error("No field paths found in $filename")
@@ -81,53 +175,51 @@ end
 Load a FieldMesh from an open HDF5 group.
 """
 function FieldMesh(h5::HDF5.Group)
-    a, _ = load_field_attrs(attrs(h5))
+    a, metadata = load_field_attrs(attrs(h5))
 
     geometry = String(a["gridGeometry"])
-    axis_labels = NTuple{3, String}(String.(a["axisLabels"]))
+    file_axes = NTuple{3, String}(String.(a["axisLabels"]))
     grid_origin = NTuple{3, Float64}(a["gridOriginOffset"])
     grid_spacing = NTuple{3, Float64}(a["gridSpacing"])
     grid_size = NTuple{3, Int}(a["gridSize"])
     ele_anchor_pt = String(a["eleAnchorPt"])
-    harmonic = _to_scalar(Int, a["harmonic"])
-    fundamental_frequency = Float64(get(a, "fundamentalFrequency", 0))
-    rf_phase = Float64(get(a, "RFphase", 0))
-    field_scale = _to_scalar(Float64, a["fieldScale"])
-
-    components = Dict{String, Array{Float64, 3}}()
-    for (record, comp_names) in FIELD_RECORD_COMPONENTS
-        haskey(h5, record) || continue
-        for cname in comp_names
-            haskey(h5[record], cname) || continue
-            key = record * "/" * cname
-            cdat = component_data(h5[key]; axis_labels=axis_labels)
-            # Ensure 3D Float64 array
-            cdat = Array{Float64, 3}(real(cdat))
-            components[key] = cdat
-        end
+    harmonic = Int(a["harmonic"])
+    fundamental_frequency = Float64(a["fundamentalFrequency"])
+    component_units = Dict{Symbol, PMDUnit}()
+    components = Dict{Symbol, Array{<:Number, 3}}()
+    for (component, path) in FIELD_RECORD_FROM_COMPONENT
+        haskey(h5, path) || continue
+        node = h5[path]
+        component_units[component] = read_unit_h5(node)
+        components[component] = _component_samples(node, :, file_axes)
     end
 
-    return FieldMesh(geometry, axis_labels, grid_origin, grid_spacing, grid_size,
-                     ele_anchor_pt, harmonic, fundamental_frequency, rf_phase,
-                     field_scale, components)
+    for key in ("gridLowerBound", "name", "gridCurvatureRadius", "masterParameter")
+        if haskey(a, key)
+            metadata[key] = a[key]
+        end
+    end
+    return FieldMesh(; geometry, grid_origin, grid_spacing, grid_size, ele_anchor_pt,
+                     harmonic, fundamental_frequency, field_scale=a["fieldScale"],
+                     rf_phase=a["RFphase"], components, component_units, metadata)
 end
-
-"""Extract a scalar from a value that might be a 1-element array."""
-_to_scalar(T, x::AbstractArray) = T(x[1])
-_to_scalar(T, x) = T(x)
 
 # ── Grid accessors ────────────────────────────────────────────────────────
 
 """
-    axis_index(fm::FieldMesh, key::String) -> Int
+    axis_index(fm::FieldMesh, key::Symbol) -> Int
 
 Return the axis index (1-based) for a named axis label.
 """
-function axis_index(fm::FieldMesh, key::String)
+function axis_index(fm::FieldMesh, key::Symbol)
     for i in 1:3
         fm.axis_labels[i] == key && return i
     end
     throw(ArgumentError("Axis not found: $key. Available: $(fm.axis_labels)"))
+end
+
+function _axis_range(fm::FieldMesh, i::Int)
+    return range(fm.grid_origin[i]; step=fm.grid_spacing[i], length=fm.grid_size[i])
 end
 
 """
@@ -135,7 +227,7 @@ end
 
 Grid minimum coordinates.
 """
-mins(fm::FieldMesh) = fm.grid_origin
+mins(fm::FieldMesh) = ntuple(i -> first(_axis_range(fm, i)), 3)
 
 """
     deltas(fm::FieldMesh) -> NTuple{3, Float64}
@@ -149,18 +241,15 @@ deltas(fm::FieldMesh) = fm.grid_spacing
 
 Grid maximum coordinates.
 """
-function maxs(fm::FieldMesh)
-    return ntuple(i -> fm.grid_origin[i] + fm.grid_spacing[i] * (fm.grid_size[i] - 1), 3)
-end
+maxs(fm::FieldMesh) = ntuple(i -> last(_axis_range(fm, i)), 3)
 
 """
-    coord_vec(fm::FieldMesh, label::String) -> Vector{Float64}
+    coord_vec(fm::FieldMesh, label::Symbol) -> Vector{Float64}
 
 Coordinate vector along the named axis.
 """
-function coord_vec(fm::FieldMesh, label::String)
-    i = axis_index(fm, label)
-    return range(fm.grid_origin[i], step=fm.grid_spacing[i], length=fm.grid_size[i]) |> collect
+function coord_vec(fm::FieldMesh, label::Symbol)
+    return collect(_axis_range(fm, axis_index(fm, label)))
 end
 
 """
@@ -170,35 +259,26 @@ Coordinate vectors for all three axes.
 """
 coord_vecs(fm::FieldMesh) = Tuple(coord_vec(fm, l) for l in fm.axis_labels)
 
-# Per-axis delta accessors
-for name in ("x", "y", "z", "r", "theta")
-    fname = Symbol("d" * name)
-    @eval begin
-        """    $($fname)(fm::FieldMesh) — grid spacing in $($name)."""
-        $fname(fm::FieldMesh) = fm.grid_spacing[axis_index(fm, $name)]
-    end
-end
-
-# Per-axis min/max accessors
-for name in ("x", "y", "z", "r", "theta")
-    fname_min = Symbol(name * "min")
-    fname_max = Symbol(name * "max")
-    @eval begin
-        """    $($fname_min)(fm::FieldMesh) — grid minimum in $($name)."""
-        $fname_min(fm::FieldMesh) = mins(fm)[axis_index(fm, $name)]
-        """    $($fname_max)(fm::FieldMesh) — grid maximum in $($name)."""
-        $fname_max(fm::FieldMesh) = maxs(fm)[axis_index(fm, $name)]
+# Named shortcuts select from the same grid quantities as the general accessors.
+for axis in (:x, :y, :z, :r, :theta)
+    for (name, accessor, description) in (
+        (Symbol(:d, axis), :deltas, "spacing"),
+        (Symbol(axis, :min), :mins, "minimum"),
+        (Symbol(axis, :max), :maxs, "maximum"),
+    )
+        doc = "    $name(fm::FieldMesh)\n\nGrid $description along the $axis axis."
+        @eval @doc $doc $name(fm::FieldMesh) = $accessor(fm)[axis_index(fm, $(QuoteNode(axis)))]
     end
 end
 
 # ── Min/Max setters ───────────────────────────────────────────────────────
 
 """
-    set_min!(fm::FieldMesh, label::String, val::Real)
+    set_min!(fm::FieldMesh, label::Symbol, val::Real)
 
 Set the grid minimum along `label` by shifting the grid origin.
 """
-function set_min!(fm::FieldMesh, label::String, val::Real)
+function set_min!(fm::FieldMesh, label::Symbol, val::Real)
     i = axis_index(fm, label)
     origin = collect(fm.grid_origin)
     origin[i] = Float64(val)
@@ -207,45 +287,17 @@ function set_min!(fm::FieldMesh, label::String, val::Real)
 end
 
 """
-    set_max!(fm::FieldMesh, label::String, val::Real)
+    set_max!(fm::FieldMesh, label::Symbol, val::Real)
 
 Set the grid maximum along `label` by shifting the grid origin.
 """
-function set_max!(fm::FieldMesh, label::String, val::Real)
+function set_max!(fm::FieldMesh, label::Symbol, val::Real)
     i = axis_index(fm, label)
     current_max = maxs(fm)[i]
     origin = collect(fm.grid_origin)
     origin[i] += Float64(val) - current_max
     fm.grid_origin = NTuple{3, Float64}(origin)
     return fm
-end
-
-# ── Field scaling ─────────────────────────────────────────────────────────
-
-"""
-    scale(fm::FieldMesh) -> Float64
-
-Field scale factor.
-"""
-scale(fm::FieldMesh) = fm.field_scale
-
-"""
-    phase(fm::FieldMesh) -> Float64
-
-Complex phase argument `φ = -2π * RFphase` in radians.
-"""
-phase(fm::FieldMesh) = -fm.rf_phase * 2π
-
-"""
-    factor(fm::FieldMesh)
-
-Complex factor to multiply fields by: `scale * exp(i * phase)`.
-Returns real if phase is zero.
-"""
-function factor(fm::FieldMesh)
-    p = phase(fm)
-    f = fm.field_scale * exp(im * p)
-    return p == 0 ? real(f) : f
 end
 
 """
@@ -270,8 +322,7 @@ is_static(fm::FieldMesh) = fm.harmonic == 0
 True if there are no non-zero magnetic field components.
 """
 function is_pure_electric(fm::FieldMesh)
-    nonzero = [k for (k, v) in fm.components if any(!iszero, v)]
-    return all(startswith(k, "electricField") for k in nonzero)
+    return all(k -> !startswith(string(k), "B") || all(iszero, _field_component(fm, k)), keys(fm.components))
 end
 
 """
@@ -280,148 +331,94 @@ end
 True if there are no non-zero electric field components.
 """
 function is_pure_magnetic(fm::FieldMesh)
-    nonzero = [k for (k, v) in fm.components if any(!iszero, v)]
-    return all(startswith(k, "magneticField") for k in nonzero)
+    return all(k -> !startswith(string(k), "E") || all(iszero, _field_component(fm, k)), keys(fm.components))
 end
 
-# ── Component access ──────────────────────────────────────────────────────
+"""
+    field_magnitude(fm, field)
+
+Pointwise magnitude of the physical electric (`:E`, V/m) or magnetic (`:B`, T)
+field in the native basis. Complex RF components contribute their squared moduli.
+"""
+function field_magnitude(fm::FieldMesh, field::Symbol)
+    field in (:E, :B) || throw(ArgumentError("Expected :E or :B, got $field"))
+    a, b, c = map(axis -> _field_component(fm, Symbol(field, axis)), fm.axis_labels)
+    return hypot.(a, b, c)
+end
 
 """
-    scaled_component(fm::FieldMesh, key::String) -> Array
+    interpolator(fm::FieldMesh, component::Symbol)
+    interpolator(fm::FieldMesh, data::AbstractArray{<:Number,3})
 
-Return a field component scaled by `factor(fm)`.
-Accepts aliases like `"Bz"` or full names like `"magneticField/z"`.
+Build a reusable linear interpolator for a physical field component or an array
+on the same grid, such as `abs.(fm.Ez)`. Call it as `itp(x, y, z)`
+for rectangular meshes or `itp(r, theta, z)` for cylindrical meshes. A
+singleton axis accepts only its stored coordinate. Queries outside the grid
+throw `BoundsError`.
+
+Rebuild the interpolator after changing the mesh.
 """
-function scaled_component(fm::FieldMesh, key::String)
-    comp_key = _resolve_component_key(fm, key)
-    if comp_key === nothing
-        return zeros(Float64, fm.grid_size)
+interpolator(fm::FieldMesh, component::Symbol) = interpolator(fm, _field_component(fm, component))
+
+function interpolator(fm::FieldMesh, data::AbstractArray{<:Number,3})
+    size(data) == fm.grid_size || throw(DimensionMismatch("field array must match grid size $(fm.grid_size)"))
+    ranges = ntuple(i -> _axis_range(fm, i), 3)
+    singleton = map(r -> length(r) == 1, ranges)
+    modes = map(s -> s ? Interpolations.NoInterp() :
+                         Interpolations.BSpline(Interpolations.Linear()), singleton)
+    grid = ntuple(3) do i
+        singleton[i] ? axes(data, i) : ranges[i]
     end
-    dat = fm.components[comp_key]
-    f = factor(fm)
-    return f == 1 ? dat : f .* dat
-end
-
-"""Resolve an alias or full component key, returning nothing if not present."""
-function _resolve_component_key(fm::FieldMesh, key::String)
-    # Direct match
-    haskey(fm.components, key) && return key
-    # Alias lookup
-    if haskey(COMPONENT_FROM_ALIAS, key)
-        full = COMPONENT_FROM_ALIAS[key]
-        haskey(fm.components, full) && return full
-        return nothing
-    end
-    throw(ArgumentError("Unknown component: $key"))
-end
-
-"""
-    _get_operator(key::String) -> (op, stripped_key)
-
-Check if key starts with `re_`, `im_`, `abs_` and return the operator + stripped key.
-"""
-function _get_operator(key::String)
-    startswith(key, "re_") && return (real, key[4:end])
-    startswith(key, "im_") && return (imag, key[4:end])
-    startswith(key, "abs_") && return (abs, key[5:end])
-    return (nothing, key)
-end
-
-"""
-    _field_magnitude(fm::FieldMesh, prefix::String) -> Array
-
-Compute field magnitude for `"E"` or `"B"`.
-"""
-function _field_magnitude(fm::FieldMesh, prefix::String)
-    if fm.geometry == "cylindrical"
-        r_key = prefix == "E" ? "Er" : "Br"
-        z_key = prefix == "E" ? "Ez" : "Bz"
-        t_key = prefix == "E" ? "Etheta" : "Btheta"
-        fr = scaled_component(fm, r_key)
-        fz = scaled_component(fm, z_key)
-        ft = scaled_component(fm, t_key)
-        return @. sqrt(abs(fr)^2 + abs(fz)^2 + abs(ft)^2)
-    elseif fm.geometry == "rectangular"
-        x_key = prefix == "E" ? "Ex" : "Bx"
-        y_key = prefix == "E" ? "Ey" : "By"
-        z_key = prefix == "E" ? "Ez" : "Bz"
-        fx = scaled_component(fm, x_key)
-        fy = scaled_component(fm, y_key)
-        fz = scaled_component(fm, z_key)
-        return @. sqrt(abs(fx)^2 + abs(fy)^2 + abs(fz)^2)
-    else
-        throw(ArgumentError("Unknown geometry: $(fm.geometry)"))
+    itp = Interpolations.scale(Interpolations.interpolate(data, modes), grid...)
+    return function (x::Real, y::Real, z::Real)
+        point = (x, y, z)
+        indices = ntuple(3) do i
+            singleton[i] || return point[i]
+            point[i] == first(ranges[i]) || throw(BoundsError(itp, point))
+            return 1
+        end
+        return itp(indices...)
     end
 end
 
-# ── getindex ──────────────────────────────────────────────────────────────
-
 """
-    fm[key::String]
+    interpolate(fm::FieldMesh, component_or_array, point::NTuple{3,Real})
 
-Access field data by key.
-
-- `fm["Bz"]`, `fm["Ez"]` — scaled field components
-- `fm["re_Bz"]`, `fm["im_Ez"]`, `fm["abs_Ez"]` — with operators
-- `fm["r"]`, `fm["z"]` — coordinate vectors
-- `fm["E"]`, `fm["B"]` — field magnitudes
+Linearly interpolate a field at one point in the mesh's native coordinates.
+Use `interpolator` to evaluate multiple points without rebuilding.
 """
-function Base.getindex(fm::FieldMesh, key::String)
-    # Coordinate vectors
-    if key in fm.axis_labels
-        return coord_vec(fm, key)
-    end
-
-    # Check for operators
-    op, stripped = _get_operator(key)
-
-    # Field magnitudes
-    dat = if stripped == "E"
-        _field_magnitude(fm, "E")
-    elseif stripped == "B"
-        _field_magnitude(fm, "B")
-    else
-        scaled_component(fm, stripped)
-    end
-
-    return op === nothing ? dat : op.(dat)
-end
+interpolate(fm::FieldMesh, component_or_array, point::NTuple{3,Real}) =
+    interpolator(fm, component_or_array)(point...)
 
 # ── I/O ───────────────────────────────────────────────────────────────────
 
-"""
-    _to_data_dict(fm::FieldMesh) -> Dict
-
-Convert FieldMesh to the data dict format expected by `write_pmd_field`.
-"""
-function _to_data_dict(fm::FieldMesh)
-    attrs = Dict{String, Any}(
+function _field_write_data(fm::FieldMesh)
+    attrs = merge(fm.metadata, Dict{String, Any}(
         "gridGeometry" => fm.geometry,
-        "axisLabels" => collect(fm.axis_labels),
+        "axisLabels" => String.(collect(fm.axis_labels)),
         "gridOriginOffset" => collect(fm.grid_origin),
         "gridSpacing" => collect(fm.grid_spacing),
         "gridSize" => collect(fm.grid_size),
-        "gridLowerBound" => [0, 0, 0],
+        "gridLowerBound" => get(fm.metadata, "gridLowerBound", [0, 0, 0]),
         "eleAnchorPt" => fm.ele_anchor_pt,
         "harmonic" => fm.harmonic,
         "fundamentalFrequency" => fm.fundamental_frequency,
         "RFphase" => fm.rf_phase,
         "fieldScale" => fm.field_scale,
-    )
-    components = Dict{String, Array}(k => v for (k, v) in fm.components)
-    return Dict{String, Any}("attrs" => attrs, "components" => components)
+    ))
+    return _field_write_data(attrs, fm.components, fm.component_units)
 end
 
 """
-    write_fieldmesh(filename::String, fm::FieldMesh)
+    write_fieldmesh(filename::AbstractString, fm::FieldMesh)
 
 Write a FieldMesh to a new openPMD-beamphysics HDF5 file.
 """
-function write_fieldmesh(filename::String, fm::FieldMesh)
+function write_fieldmesh(filename::AbstractString, fm::FieldMesh)
+    data = _field_write_data(fm)
     h5open(filename, "w") do h5
         pmd_field_init(h5)
-        g = create_group(h5, "ExternalFieldPath/1")
-        write_pmd_field(g, _to_data_dict(fm))
+        _write_pmd_field(h5, data, "ExternalFieldPath/1")
     end
 end
 
@@ -431,7 +428,7 @@ end
 Write a FieldMesh to an open HDF5 group.
 """
 function write_fieldmesh(h5, fm::FieldMesh; name=nothing)
-    write_pmd_field(h5, _to_data_dict(fm); name=name)
+    _write_pmd_field(h5, _field_write_data(fm), name)
 end
 
 # ── Base overloads ────────────────────────────────────────────────────────
@@ -449,14 +446,25 @@ function Base.:(==)(a::FieldMesh, b::FieldMesh)
     a.ele_anchor_pt == b.ele_anchor_pt || return false
     a.harmonic == b.harmonic || return false
     a.fundamental_frequency == b.fundamental_frequency || return false
-    a.rf_phase == b.rf_phase || return false
-    a.field_scale == b.field_scale || return false
-    keys(a.components) == keys(b.components) || return false
-    return all(a.components[k] == b.components[k] for k in keys(a.components))
+    a.field_scale == b.field_scale && a.rf_phase == b.rf_phase || return false
+    a.metadata == b.metadata || return false
+    for name in _native_components(a.geometry)
+        default_unit = pg_units(String(name))
+        get(a.component_units, name, default_unit) == get(b.component_units, name, default_unit) || return false
+        x = get(a.components, name, nothing)
+        y = get(b.components, name, nothing)
+        x === y && continue
+        if isnothing(x) || isnothing(y)
+            all(iszero, something(x, y)) || return false
+        elseif x != y
+            return false
+        end
+    end
+    return true
 end
 
-Base.copy(fm::FieldMesh) = FieldMesh(
-    fm.geometry, fm.axis_labels, fm.grid_origin, fm.grid_spacing, fm.grid_size,
-    fm.ele_anchor_pt, fm.harmonic, fm.fundamental_frequency, fm.rf_phase,
-    fm.field_scale, Dict(k => copy(v) for (k, v) in fm.components)
+Base.copy(fm::FieldMesh) = FieldMesh(;
+    fm.geometry, fm.grid_origin, fm.grid_spacing, fm.grid_size, fm.ele_anchor_pt,
+    fm.harmonic, fm.fundamental_frequency, components=deepcopy(fm.components),
+    fm.field_scale, fm.rf_phase, component_units=copy(fm.component_units), metadata=deepcopy(fm.metadata),
 )
