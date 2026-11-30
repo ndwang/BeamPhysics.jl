@@ -127,7 +127,7 @@ theta_grid = only(coord_vec(fm, :theta))
 x, y, z = 0.012, 0.016, -0.04  # particle position [m]
 radius = hypot(x, y)
 azimuth = atan(y, x)
-_, _, _, Br, _, Bz = field_at(fm, (radius, theta_grid, z), 0)
+_, _, _, Br, _, Bz = field_at(fm, (radius, theta_grid, z))
 Bx = Br * cos(azimuth)
 By = Br * sin(azimuth)
 ```
@@ -138,16 +138,17 @@ sample a mesh. Components not supplied to the constructor are read as zero;
 include a zero-filled component if you intend to edit it later.
 
 ```julia
-Ex, Ey, Ez, Bx, By, Bz = interpolate(fm, point)
-Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point, t)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point; time=t)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point; phase_turns=frequency(fm) * t)
 ```
 
-Both calls sample the six components in native E-then-B order (rectangular or
-cylindrical). E/B content is independent of time dependence. For time-varying
-maps, `interpolate` returns phasors in physical units with the map phase applied.
-`field_at` returns instantaneous real values at time `t` in seconds relative to the
-map's phase reference. A rectangular slice plot applies its transform to the
-interpolated field (for example, amplitude after phasor interpolation).
+Without keywords, `field_at` samples the map in its native basis (rectangular
+or cylindrical), with units, scale, and stored phase applied. An RF map returns
+complex phasors. With either `time` in seconds or `phase_turns` in cycles
+relative to the map's phase reference, it returns instantaneous real fields.
+Static fields are independent of time and phase. A rectangular slice plot
+applies its transform after sampling (for example, taking the phasor magnitude).
 
 ## Field Properties
 

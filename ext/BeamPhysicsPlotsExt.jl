@@ -490,7 +490,7 @@ function _fieldmesh_plot_rectangular(fm::FieldMesh, component, values, transform
     x, y, z = coord_vecs(fm)
 
     i = BeamPhysics._component_index(fm, component)
-    field(x, y, z) = transform(BeamPhysics.interpolate(fm, (x, y, z))[i])
+    field(x, y, z) = transform(BeamPhysics.field_at(fm, (x, y, z))[i])
 
     if slice_axis == :y
         dat = [field(xi, slice_val, zi) for xi in x, zi in z]
@@ -537,7 +537,7 @@ function fieldmesh_plot_onaxis(fm::FieldMesh; kwargs...)
     z = coord_vec(fm, :z)
     p = plot(; xlabel="\$z\$ (m)", kwargs...)
     plotted_electric = false
-    samples = [BeamPhysics.interpolate(fm, (0, second_coord, zi)) for zi in z]
+    samples = [BeamPhysics.field_at(fm, (0, second_coord, zi)) for zi in z]
     for component in components
         component in fm.component_names || continue
         i = BeamPhysics._component_index(fm, component)

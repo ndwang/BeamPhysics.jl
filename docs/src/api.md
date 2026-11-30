@@ -131,7 +131,6 @@ is_pure_electric
 is_pure_magnetic
 field_magnitude
 raw_component
-interpolate
 field_at
 set_min!
 set_max!

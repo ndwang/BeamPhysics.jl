@@ -406,29 +406,30 @@ end
 end
 
 """
-    interpolate(fm::FieldMesh, point::NTuple{3,Real})
+    field_at(fm::FieldMesh, point::NTuple{3,Real}; time=nothing, phase_turns=nothing)
 
-Linearly sample all six field components in native E-then-B order. Returns
-scaled values (phasors for a time-varying map). Missing components are zero.
-Queries outside the grid throw BoundsError.
+Linearly sample all six field components in native E-then-B order, in physical
+units with the map's stored phase applied. With neither keyword, return the
+sampled values, including complex amplitudes for RF maps. With `time` (seconds
+relative to the map's reference time) or `phase_turns` (phase advance in cycles
+from that reference), return the instantaneous real field. Static fields do not
+vary with time or phase. Specify at most one keyword.
+
+Missing components are zero. Queries outside the grid throw `BoundsError`.
 """
-function interpolate(fm::FieldMesh, point::NTuple{3,Real})
+function field_at(fm::FieldMesh, point::NTuple{3,Real}; time=nothing, phase_turns=nothing)
+    isnothing(time) || isnothing(phase_turns) ||
+        throw(ArgumentError("Specify time or phase_turns, not both"))
     W = _weight_type(fm)
-    T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
-    return _interpolate_field(fm, point, T, _map_phase(fm, T))
-end
-
-"""
-    field_at(fm::FieldMesh, point::NTuple{3,Real}, t::Real)
-
-Return the six instantaneous real field components. For a time-varying map,
-time is in seconds relative to the map's phase reference.
-"""
-function field_at(fm::FieldMesh, point::NTuple{3,Real}, t::Real)
-    W = _weight_type(fm)
+    if isnothing(time) && isnothing(phase_turns)
+        T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
+        return _interpolate_field(fm, point, T, _map_phase(fm, T))
+    end
     is_static(fm) && return _interpolate_field(fm, point, W, _map_phase(fm, W))
-    phase = W(-2 * (frequency(fm) * t + fm.rf_phase))
-    return map(real, _interpolate_field(fm, point, Complex{W}, cispi(phase)))
+
+    advance = isnothing(time) ? phase_turns : frequency(fm) * time
+    rotation = _map_phase(fm, Complex{W}) * Complex{W}(cispi(-2 * advance))
+    return map(real, _interpolate_field(fm, point, Complex{W}, rotation))
 end
 
 function _interpolate_field(fm, point, ::Type{T}, phase) where {T}
