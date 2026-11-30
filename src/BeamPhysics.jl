@@ -2,6 +2,7 @@ module BeamPhysics
 
 # External dependencies
 using HDF5
+import Adapt
 import Interpolations
 using StaticArrays: SVector
 using StatsBase: weights

@@ -395,22 +395,53 @@ function field_magnitude(fm::FieldMesh, field::Symbol)
     return hypot.(a, b, c)
 end
 
-# Keep the interpolator in index coordinates so shifting the grid does not
-# rebuild it. Check the physical domain before rounding indices to the weight type.
-@inline function _sample_grid(fm::FieldMesh, position)
-    W = _weight_type(fm)
-    indices = ntuple(3) do i
-        lo = fm.grid_origin[i]
-        hi = last(_axis_range(fm, i))
-        x = position[i]
-        lo <= x <= hi || throw(BoundsError(fm, position))
-        n = fm.grid_size[i]
-        n == 1 && return one(W)
-        return x == hi ? W(n) : W(1 + (x - lo) / fm.grid_spacing[i])
-    end
-    return fm.interpolator(indices...)
+# Numerical data for sampling. Adapt moves only the interpolator's storage.
+struct _FieldMeshData{G,I,W,P}
+    interpolator::I
+    grid_origin::NTuple{3,Float64}
+    grid_spacing::NTuple{3,Float64}
+    grid_size::NTuple{3,Int}
+    grid_max::NTuple{3,Float64}
+    component_lanes::NTuple{6,Int}
+    component_scale::NTuple{6,W}
+    frequency::Float64
+    map_phase::P
+    static::Bool
 end
 
+function _field_mesh_data(fm::FieldMesh{N,T,W,I,G}) where {N,T,W,I,G}
+    static = is_static(fm)
+    phase = static && iszero(fm.rf_phase) ? one(W) : _map_phase(fm, Complex{W})
+    names = _native_components(fm)
+    scale = map(name -> _field_gain(fm, name, W, one(W)), names)
+    return _FieldMeshData{G,I,W,typeof(phase)}(
+        fm.interpolator, fm.grid_origin, fm.grid_spacing, fm.grid_size, maxs(fm),
+        fm.component_lanes, scale, frequency(fm), phase, static)
+end
+
+Adapt.adapt_structure(to, fm::FieldMesh) = Adapt.adapt(to, _field_mesh_data(fm))
+
+function Adapt.adapt_structure(to, m::_FieldMeshData{G,I,W,P}) where {G,I,W,P}
+    itp = Adapt.adapt(to, m.interpolator)
+    return _FieldMeshData{G,typeof(itp),W,P}(
+        itp, m.grid_origin, m.grid_spacing, m.grid_size, m.grid_max,
+        m.component_lanes, m.component_scale, m.frequency, m.map_phase, m.static)
+end
+
+# Check physical bounds before rounding indices to the interpolator's weight type.
+@inline function _grid_index(m::_FieldMeshData{G,I,W}, x, i) where {G,I,W}
+    lo = m.grid_origin[i]
+    hi = m.grid_max[i]
+    lo <= x <= hi || throw(BoundsError())
+    n = m.grid_size[i]
+    n == 1 && return one(W)
+    return x == hi ? W(n) : W(1 + (x - lo) / m.grid_spacing[i])
+end
+
+@inline function _sample_grid(m::_FieldMeshData, position)
+    indices = ntuple(i -> _grid_index(m, position[i], i), Val(3))
+    return @inbounds m.interpolator(indices...)
+end
 """
     field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
 
@@ -423,21 +454,25 @@ vary with time or phase. Specify at most one keyword.
 
 Missing components are zero. Queries outside the grid throw `BoundsError`.
 """
-function field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
-    isnothing(time) || isnothing(phase) ||
-        throw(ArgumentError("Specify time or phase, not both"))
-    W = _weight_type(fm)
-    if isnothing(time) && isnothing(phase)
-        T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
-        return _interpolate_field(fm, position, T, _map_phase(fm, T))
-    end
-    is_static(fm) && return _interpolate_field(fm, position, W, _map_phase(fm, W))
-
-    advance = isnothing(time) ? phase : frequency(fm) * time
-    rotation = _map_phase(fm, Complex{W}) * Complex{W}(cispi(-2 * advance))
-    return map(real, _interpolate_field(fm, position, Complex{W}, rotation))
+function field_at(fm::FieldMesh{N,T,W}, position::NTuple{3,Real};
+                  time=nothing, phase=nothing) where {N,T,W}
+    values = field_at(_field_mesh_data(fm), position; time, phase)
+    return isnothing(time) && isnothing(phase) ? values : values::NTuple{6,W}
 end
 
+@inline function field_at(m::_FieldMeshData{G,I,W}, position::NTuple{3,Real};
+                          time=nothing, phase=nothing) where {G,I,W}
+    isnothing(time) || isnothing(phase) ||
+        throw(ArgumentError("Specify time or phase, not both"))
+    if isnothing(time) && isnothing(phase)
+        return _interpolate_field(m, position, m.map_phase)
+    end
+    m.static && return _interpolate_field(m, position, real(m.map_phase))
+
+    advance = isnothing(time) ? phase : m.frequency * time
+    rotation = m.map_phase * Complex{W}(cispi(-2 * advance))
+    return map(real, _interpolate_field(m, position, rotation))
+end
 """
     field_at_cartesian(fm::FieldMesh, position; time=nothing, phase=nothing)
 
@@ -448,12 +483,15 @@ map, the transverse components are zero. For a multi-plane map an on-axis
 query uses the first plane as the basis convention. No element placement or
 anchor shift is applied. Queries outside the sampled grid throw `BoundsError`.
 """
-field_at_cartesian(fm::FieldMesh{N,T,W,I,:rectangular}, position::NTuple{3,Real};
-                   time=nothing, phase=nothing) where {N,T,W,I} =
+field_at_cartesian(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing) =
+    field_at_cartesian(_field_mesh_data(fm), position; time, phase)
+
+field_at_cartesian(fm::_FieldMeshData{:rectangular}, position::NTuple{3,Real};
+                   time=nothing, phase=nothing) =
     field_at(fm, position; time, phase)
 
-function field_at_cartesian(fm::FieldMesh{N,T,W,I,:cylindrical}, position::NTuple{3,Real};
-                            time=nothing, phase=nothing) where {N,T,W,I}
+function field_at_cartesian(fm::_FieldMeshData{:cylindrical,I,W}, position::NTuple{3,Real};
+                            time=nothing, phase=nothing) where {I,W}
     x, y, z = position
     r = hypot(x, y)
     theta0 = fm.grid_origin[2]
@@ -465,8 +503,8 @@ function field_at_cartesian(fm::FieldMesh{N,T,W,I,:cylindrical}, position::NTupl
         end
         c, s = W(x/r), W(y/r)
     else
-        theta = iszero(r) ? theta0 : atan(y, x)
-        sampled_theta = theta0 <= theta <= last(_axis_range(fm, 2)) ?
+        theta = iszero(r) ? theta0 : oftype(theta0, atan(y, x))
+        sampled_theta = theta0 <= theta <= fm.grid_max[2] ?
                         theta : theta0 + mod(theta - theta0, 2pi)
         f = field_at(fm, (r, sampled_theta, z); time, phase)
         s, c = map(W, sincos(theta))
@@ -475,17 +513,16 @@ function field_at_cartesian(fm::FieldMesh{N,T,W,I,:cylindrical}, position::NTupl
             _rotate_cylindrical(f[4], f[5], f[6], c, s)...)
 end
 
-function _interpolate_field(fm, position, ::Type{T}, phase) where {T}
-    names = _native_components(fm)
-    values = _sample_grid(fm, position)
-    return ntuple(6) do i
-        lane = fm.component_lanes[i]
+@inline function _interpolate_field(m::_FieldMeshData, position, rotation::T) where {T}
+    values = _sample_grid(m, position)
+    return ntuple(Val(6)) do i
+        lane = m.component_lanes[i]
         iszero(lane) && return zero(T)
-        profile = is_static(fm) ? real(values[lane]) : values[lane]
-        return convert(T, _field_gain(fm, names[i], T, phase) * profile)
+        value = @inbounds values[lane]
+        profile = m.static ? real(value) : value
+        return T((m.component_scale[i] * rotation) * profile)
     end
 end
-
 # ── I/O ───────────────────────────────────────────────────────────────────
 
 function _field_write_data(fm::FieldMesh)
