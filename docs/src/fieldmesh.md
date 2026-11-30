@@ -138,13 +138,14 @@ sample a mesh. Components not supplied to the constructor are read as zero;
 include a zero-filled component if you intend to edit it later.
 
 ```julia
-Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point)
-Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point; time=t)
-Ex, Ey, Ez, Bx, By, Bz = field_at(fm, point; phase_turns=frequency(fm) * t)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, position)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, position; time=t)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, position; phase_turns=frequency(fm) * t)
 ```
 
-Without keywords, `field_at` samples the map in its native basis (rectangular
-or cylindrical), with units, scale, and stored phase applied. An RF map returns
+Pass `position` as a tuple in the mesh’s native coordinates: `(x, y, z)` for a
+rectangular mesh or `(r, θ, z)` for a cylindrical mesh. Without keywords,
+`field_at` returns samples with units, scale, and stored phase applied. An RF map returns
 complex phasors. With either `time` in seconds or `phase_turns` in cycles
 relative to the map's phase reference, it returns instantaneous real fields.
 Static fields are independent of time and phase. A rectangular slice plot

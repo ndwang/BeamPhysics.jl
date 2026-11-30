@@ -391,13 +391,13 @@ end
 
 # Keep the interpolator in index coordinates so shifting the grid does not
 # rebuild it. Check the physical domain before rounding indices to the weight type.
-@inline function _sample_grid(fm::FieldMesh, point)
+@inline function _sample_grid(fm::FieldMesh, position)
     W = _weight_type(fm)
     indices = ntuple(3) do i
         lo = fm.grid_origin[i]
         hi = last(_axis_range(fm, i))
-        x = point[i]
-        lo <= x <= hi || throw(BoundsError(fm, point))
+        x = position[i]
+        lo <= x <= hi || throw(BoundsError(fm, position))
         n = fm.grid_size[i]
         n == 1 && return one(W)
         return x == hi ? W(n) : W(1 + (x - lo) / fm.grid_spacing[i])
@@ -406,7 +406,7 @@ end
 end
 
 """
-    field_at(fm::FieldMesh, point::NTuple{3,Real}; time=nothing, phase_turns=nothing)
+    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase_turns=nothing)
 
 Linearly sample all six field components in native E-then-B order, in physical
 units with the map's stored phase applied. With neither keyword, return the
@@ -417,24 +417,24 @@ vary with time or phase. Specify at most one keyword.
 
 Missing components are zero. Queries outside the grid throw `BoundsError`.
 """
-function field_at(fm::FieldMesh, point::NTuple{3,Real}; time=nothing, phase_turns=nothing)
+function field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase_turns=nothing)
     isnothing(time) || isnothing(phase_turns) ||
         throw(ArgumentError("Specify time or phase_turns, not both"))
     W = _weight_type(fm)
     if isnothing(time) && isnothing(phase_turns)
         T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
-        return _interpolate_field(fm, point, T, _map_phase(fm, T))
+        return _interpolate_field(fm, position, T, _map_phase(fm, T))
     end
-    is_static(fm) && return _interpolate_field(fm, point, W, _map_phase(fm, W))
+    is_static(fm) && return _interpolate_field(fm, position, W, _map_phase(fm, W))
 
     advance = isnothing(time) ? phase_turns : frequency(fm) * time
     rotation = _map_phase(fm, Complex{W}) * Complex{W}(cispi(-2 * advance))
-    return map(real, _interpolate_field(fm, point, Complex{W}, rotation))
+    return map(real, _interpolate_field(fm, position, Complex{W}, rotation))
 end
 
-function _interpolate_field(fm, point, ::Type{T}, phase) where {T}
+function _interpolate_field(fm, position, ::Type{T}, phase) where {T}
     names = _native_components(fm.geometry)
-    values = _sample_grid(fm, point)
+    values = _sample_grid(fm, position)
     return ntuple(6) do i
         lane = fm.component_lanes[i]
         iszero(lane) && return zero(T)
