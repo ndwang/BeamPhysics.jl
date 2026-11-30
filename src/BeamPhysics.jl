@@ -12,6 +12,7 @@ import Statistics: mean, std, cov
 # Include all source files in dependency order
 include("units.jl")
 include("readers.jl")
+include("coordinates.jl")
 include("fieldmesh.jl")
 include("particles.jl")
 include("statistics.jl")
@@ -22,7 +23,9 @@ include("plotting.jl")
 # Export key types and constructors
 export Species, ParticleGroup, ParticleGroupView, single_particle
 export FieldMesh, write_fieldmesh
-export raw_component, field_at
+export raw_component, field_at, field_at_cartesian
+export cartesian_to_cylindrical, cylindrical_to_cartesian
+export cartesian_to_cylindrical_vector, cylindrical_to_cartesian_vector
 export axis_index, mins, maxs, deltas, coord_vec, coord_vecs
 export frequency, field_magnitude
 export is_static, is_pure_electric, is_pure_magnetic

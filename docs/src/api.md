@@ -132,6 +132,11 @@ is_pure_magnetic
 field_magnitude
 raw_component
 field_at
+field_at_cartesian
+cartesian_to_cylindrical
+cylindrical_to_cartesian
+cartesian_to_cylindrical_vector
+cylindrical_to_cartesian_vector
 set_min!
 set_max!
 write_fieldmesh
