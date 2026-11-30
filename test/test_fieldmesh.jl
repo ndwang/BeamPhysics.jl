@@ -334,3 +334,41 @@ end
           (4.5f0, 0f0, 0f0, 0f0, 0f0, 9f0)
     @test_throws ArgumentError field_at(rf, position; time=t, phase=0.25f0)
 end
+
+@testset "Cartesian field sampling" begin
+    xyz = (-0.3, 0.4, 0.2)
+    r, theta, z = cartesian_to_cylindrical(xyz)
+    @test r == 0.5
+    @test all(isapprox.(cylindrical_to_cartesian((r, theta, z)), xyz))
+    vector = (1.0 + 2im, 3.0 - im, 4.0im)
+    cylindrical_vector = cartesian_to_cylindrical_vector(vector, theta)
+    @test all(isapprox.(cylindrical_to_cartesian_vector(cylindrical_vector, theta), vector))
+
+    solenoid = FieldMesh(FIELDMESH_FILE)
+    native = field_at(solenoid, (0.01, 0.0, -0.04))
+    cartesian = field_at_cartesian(solenoid, (0.0, 0.01, -0.04))
+    @test cartesian == (-native[2], native[1], native[3], -native[5], native[4], native[6])
+    axis = field_at_cartesian(solenoid, (0.0, 0.0, -0.04))
+    @test axis == (0, 0, 0, 0, 0, field_at(solenoid, (0.0, 0.0, -0.04))[6])
+
+    grid = (; grid_size=(2, 2, 2), ele_anchor_pt="center", harmonic=1,
+             fundamental_frequency=1e8, rf_phase=0.125)
+    values = [ComplexF32(j, 1) for i in 1:2, j in 1:2, k in 1:2]
+    rf = FieldMesh(; grid..., geometry="cylindrical", grid_origin=(0, 3pi/2, 0),
+                    grid_spacing=(1, pi/2, 1), components=Dict(:Er => values, :Bz => values))
+    p = (0.5, -0.5, 0.5)
+    theta = -pi/4
+    from_native = field_at(rf, (hypot(p[1], p[2]), 7pi/4, p[3]))
+    evaluated = field_at_cartesian(rf, p)
+    @test evaluated isa NTuple{6,ComplexF32}
+    expected = (cylindrical_to_cartesian_vector(from_native[1:3], theta)...,
+                cylindrical_to_cartesian_vector(from_native[4:6], theta)...)
+    @test all(isapprox.(evaluated, expected; rtol=1e-6))
+    @test field_at_cartesian(rf, p; time=2.5e-9) === field_at_cartesian(rf, p; phase=0.25)
+    @test_throws BoundsError field_at_cartesian(rf, (0.5, 0.5, 0.5))
+
+    rectangular = FieldMesh(; grid..., geometry="rectangular", grid_origin=(0, 0, 0),
+                             grid_spacing=(1, 1, 1), components=Dict(:Ex => values))
+    @test field_at_cartesian(rectangular, (0.5, 0.5, 0.5); phase=0.25) ===
+          field_at(rectangular, (0.5, 0.5, 0.5); phase=0.25)
+end
