@@ -74,7 +74,7 @@ See [`FieldMesh`](@ref), [`field_paths`](@ref).
 
 Fields load in (x, y, z) or (r, theta, z) order, including files with a reversed
 axis layout or the legacy Fortran order marker. The reader retains the unscaled
-samples in `fm.components` and each component's openPMD unit in `fm.component_units`.
+samples exposed by `raw_component(fm, name)` and each component's openPMD unit in `fm.component_units`.
 Each unit has its own `unitSI` conversion factor. The mesh-wide `fieldScale`
 and `RFphase` attributes are available as `fm.field_scale` and `fm.rf_phase`.
 Physical properties such as `fm.Bz` apply the component unit, scale, and phase

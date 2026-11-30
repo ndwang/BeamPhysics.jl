@@ -8,7 +8,7 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
 
     @testset "Linear interpolation" begin
         fm = FieldMesh(FIELDMESH_FILE)
-        itp = interpolator(fm, :Bz)
+        itp(r, θ, z) = interpolate(fm, (r, θ, z))[6]
         r, theta, z = coord_vecs(fm)
         bz = fm.Bz
         @test itp(0, theta[1], z[end]) ≈ bz[1, 1, end]
@@ -23,12 +23,7 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
                        grid_spacing=(1.0, 2.0, 2.0), grid_size=size(ex), ele_anchor_pt="center",
                        harmonic=1, fundamental_frequency=1.3e9, components=Dict(:Ex => ex),
                        field_scale=2.0, rf_phase=0.25)
-        @test interpolator(rf, rf.Ex)(0.25, 3, 1.5) == interpolator(rf, :Ex)(0.25, 3, 1.5)
-        @test_throws DimensionMismatch interpolator(rf, zeros(2, 2, 2))
-        @test_throws ArgumentError interpolator(rf, :grid_size)
-        @test interpolate(rf, :Ex, (0.25, 3, 1.5)) ≈ -2.5 - 21.5im
-        @test interpolate(rf, abs.(rf.Ex), (0.25, 0, -2)) ≈
-            0.75 * abs(rf.Ex[1, 1, 1]) + 0.25 * abs(rf.Ex[2, 1, 1])
+        @test interpolate(rf, (0.25, 3, 1.5))[1] ≈ -2.5 - 21.5im
     end
 
     @testset "Retained views follow component units" begin
@@ -41,7 +36,7 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         fm.component_units[:Bz] = PMDUnit("T")
         @test bz[1] == fm.Bz[1] == 2
         bz[1] = 3
-        @test fm.components[:Bz][1] == fm.Bz[1] == 3
+        @test raw_component(fm, :Bz)[1] == fm.Bz[1] == 3
     end
 
     @testset "Construction from HDF5 file" begin
@@ -73,7 +68,7 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         rf = FieldMesh(joinpath(@__DIR__, "fixtures", "openpmd_python_rf.h5"))
         @test mins(rf) == map(first, coord_vecs(rf))
         @test maxs(rf) == map(last, coord_vecs(rf))
-        @test interpolate(rf, :Ex, maxs(rf)) ≈ rf.Ex[end, end, end]
+        @test interpolate(rf, maxs(rf))[1] ≈ rf.Ex[end, end, end]
 
         fm = FieldMesh(FIELDMESH_FILE)
 
@@ -134,25 +129,21 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         @test_throws ArgumentError fm.Bx
         @test_throws ArgumentError fm.weight
         @test size(fm.Bz) == fm.grid_size
-        @test fm.components[:Bz][1, 1, 241] ≈ 1.0
+        @test raw_component(fm, :Bz)[1, 1, 241] ≈ 1.0
         @test fm.Bz[1, 1, 241] ≈ 0.06
         @test field_magnitude(fm, :B) ≈ sqrt.(abs2.(fm.Br) .+ abs2.(fm.Btheta) .+ abs2.(fm.Bz))
         @test all(iszero, field_magnitude(fm, :E))
-        @test !haskey(fm.components, :Ez)
+        @test :Ez ∉ fm.component_names
         untouched = copy(fm)
         @test all(iszero, fm.Ez)
         fm.Ez[1] = 0
-        @test !haskey(fm.components, :Ez)
         @test fm == untouched
-        fm.Ez[1] = 9.0
-        @test fm.Ez[1] == 9.0
-        @test field_magnitude(fm, :E)[1] == 9.0
-        @test !is_pure_magnetic(fm)
+        @test_throws ArgumentError (fm.Ez[1] = 9.0)
         @test_throws ArgumentError field_magnitude(fm, :Q)
 
         grid = (; geometry="rectangular", grid_origin=(0, 0, 0), grid_spacing=(1, 1, 1),
                   grid_size=(2, 2, 2), ele_anchor_pt="center", harmonic=1, fundamental_frequency=10.0)
-        mesh = FieldMesh(; grid..., components=Dict(:Ex => fill(4im, grid.grid_size)))
+        mesh = FieldMesh(; grid..., components=Dict(:Ex => fill(4im, grid.grid_size), :By => zeros(grid.grid_size)))
         @test is_pure_electric(mesh)
         @test frequency(mesh) == 10.0
         @test all(==(4), field_magnitude(mesh, :E))
@@ -175,11 +166,11 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         @test bz[center] ≈ 0.12
         @test axis_profile[241] ≈ 0.12
         @test snapshot[center] ≈ 0.06
-        @test interpolate(fm, :Bz, (0, 0, 0)) ≈ 0.12
+        @test interpolate(fm, (0, 0, 0))[6] ≈ 0.12
         @test field_magnitude(fm, :B)[center] ≈ 0.12
 
         bz[center] = 0.24
-        @test fm.components[:Bz][center] ≈ 2.0
+        @test raw_component(fm, :Bz)[center] ≈ 2.0
         fm.field_scale = 0
         @test size(bz) == fm.grid_size
         @test all(iszero, bz)
@@ -195,7 +186,7 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         @test eltype(fm.Bz) === ComplexF64
         @test collect(fm.Bz)[center] ≈ -0.12im
         @test only(fieldmesh_plot_onaxis(fm).series_list)[:y][241] ≈ -0.12
-        @test interpolate(fm, :Bz, (0, 0, 0)) ≈ -0.12im
+        @test interpolate(fm, (0, 0, 0))[6] ≈ -0.12im
     end
 
     @testset "Setters" begin
@@ -243,14 +234,8 @@ const FIELDMESH_FILE = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
             @test fm2.field_scale == fm.field_scale
             @test fm2.rf_phase == fm.rf_phase
             @test fm2.metadata == fm.metadata
-            @test keys(fm2.components) == keys(fm.components)
-            for k in keys(fm.components)
-                @test fm2.components[k] ≈ fm.components[k]
-            end
-            # Detect an invalid replacement before opening the existing file for writing.
-            fm.components[:Bz] = zeros(1, 1, 1)
-            @test_throws DimensionMismatch write_fieldmesh(tmpfile, fm)
-            @test FieldMesh(tmpfile) == fm2
+            @test fm2 == fm
+            @test fm2.component_names == fm.component_names
         finally
             isfile(tmpfile) && rm(tmpfile)
         end
@@ -283,7 +268,7 @@ end
     fm.rf_phase = 0.25      # one quarter turn, multiplier -2im
     @test bz ≈ (4-2im) .* field
     @test field_magnitude(fm, :B) ≈ abs.(bz)
-    @test interpolate(fm, :Bz, (0, 0, 1)) ≈ 11 * (4-2im)
+    @test interpolate(fm, (0, 0, 1))[6] ≈ 11 * (4-2im)
     rf_cut = fieldmesh_plot(fm; component=:Bz, transform=imag, z=1)
     @test rf_cut.series_list[1][:z].surf ≈ [-2*(11 + 3xi + 2yi) for yi in y, xi in x]
     ex_re, bz_re, bz_im = fieldmesh_plot_onaxis(fm).series_list
@@ -291,17 +276,18 @@ end
     @test bz_re[:y] ≈ 4 .* (10 .+ z)
     @test bz_im[:y] ≈ -2 .* (10 .+ z)
     bz[1] = 6 - 8im
-    @test fm.components[:Bz][1] ≈ 4 + 3im
+    @test raw_component(fm, :Bz)[1] ≈ 4 + 3im
 
     # Opposite phases at neighboring samples have the same magnitude.
     fm.Ex[1, :, :] .= -im
     fm.Ex[2, :, :] .= im
     magnitude = fieldmesh_plot(fm; component=:Ex, transform=abs, x=0)
-    @test magnitude.series_list[1][:z].surf == ones(length(y), length(z))
+    @test magnitude.series_list[1][:z].surf == zeros(length(y), length(z))
 
     cylindrical = FieldMesh(; geometry="cylindrical", grid_origin=(0., 0., 0.), grid_spacing=(1., 0., 1.),
                             grid_size=(2, 1, 3), ele_anchor_pt="center", harmonic=1, fundamental_frequency=1e9,
-                            components=Dict(:Ez => [im*(1+r+zi) for r in 0:1, t in 1:1, zi in z]))
+                            components=Dict(:Ez => [im*(1+r+zi) for r in 0:1, t in 1:1, zi in z],
+                                            :Br => zeros(2, 1, length(z))))
     cylindrical.Bz  # inspecting an omitted component should not add a trace
     cyl_series = only(fieldmesh_plot_onaxis(cylindrical).series_list)
     @test cyl_series[:y] ≈ 1 .+ z
@@ -316,4 +302,29 @@ end
     @test radial.series_list[1][:z].surf[1, :] ≈ -(1 .+ z)
     radial_abs = fieldmesh_plot(cylindrical; component=:Br, transform=abs, mirror=true)
     @test radial_abs.series_list[1][:z].surf[1, :] ≈ 1 .+ z
+end
+
+@testset "Packed samples, component edits and clock" begin
+    grid = (; geometry="rectangular", grid_origin=(0, 0, 0),
+             grid_spacing=(1, 1, 1), grid_size=(2, 2, 2), ele_anchor_pt="center")
+    position = (0.5, 0.5, 0.5)
+    seed = reshape(Float32.(0:7), grid.grid_size)
+    static = FieldMesh(; grid..., harmonic=0, fundamental_frequency=0,
+                       components=Dict(:Ex => seed, :Bz => 2 .* seed))
+    @test @inferred(field_at(static, position, 0)) === (3.5f0, 0f0, 0f0, 0f0, 0f0, 7f0)
+    itp = static.interpolator
+    raw_component(static, :Ex)[1] = 8
+    static.Bz[1] = 16
+    @test field_at(static, position, 0) === (4.5f0, 0f0, 0f0, 0f0, 0f0, 9f0)
+    set_min!(static, :z, -1)
+    @test static.interpolator === itp
+    @test field_at(static, (0.5, 0.5, -0.5), 0) === (4.5f0, 0f0, 0f0, 0f0, 0f0, 9f0)
+    @test_throws BoundsError field_at(static, position, 0)
+
+    rf = FieldMesh(; grid..., harmonic=2, fundamental_frequency=1f8, rf_phase=0.25,
+                    components=Dict(:Bz => fill(ComplexF32(3, 4), grid.grid_size)))
+    @test is_pure_magnetic(rf) && !is_static(rf)
+    @test interpolate(rf, position)[6] === ComplexF32(4, -3)
+    @test @inferred(field_at(rf, position, 0)) === (0f0, 0f0, 0f0, 0f0, 0f0, 4f0)
+    @test field_at(rf, position, 1.25e-9)[6] == -3f0
 end

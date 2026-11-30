@@ -25,10 +25,9 @@ the azimuth is in radians. The harmonic and fundamental frequency (Hz) define
 the operating frequency.
 
 Access native components as properties, for example `fm.Bz` or `fm.Etheta`.
-These are writable physical-field views of the unscaled arrays in `fm.components`.
-Set `fm.field_scale` to change the overall amplitude and `fm.rf_phase` to
-change phase in turns. Edit `fm.components[:Bz]` to change the underlying profile,
-including while the scale is zero. Omitted native components read as zero.
+Physical-field views and raw_component(fm, :Bz) share the interpolation grid.
+The latter edits unscaled samples, even when the field scale is zero.
+Omitted components read as zero; include a component at construction to edit it.
 Constructor arrays use SI units by default. Use `component_units` to specify
 the units of stored samples.
 
@@ -38,18 +37,20 @@ fm.Bz               # physical longitudinal magnetic field [T]
 coord_vec(fm, :z)   # grid coordinates [m]
 ```
 """
-mutable struct FieldMesh
+mutable struct FieldMesh{N,T,W,I}
     const geometry::String
     const axis_labels::NTuple{3, Symbol}
     grid_origin::NTuple{3, Float64}
     grid_spacing::NTuple{3, Float64}
     const grid_size::NTuple{3, Int}
     ele_anchor_pt::String
-    harmonic::Int
+    const harmonic::Int
     fundamental_frequency::Float64
     field_scale::Float64
     rf_phase::Float64
-    const components::Dict{Symbol, Array{<:Number, 3}}
+    const interpolator::I
+    const component_names::NTuple{N,Symbol}
+    const component_lanes::NTuple{6,Int}
     const component_units::Dict{Symbol, PMDUnit}
     const metadata::Dict{String, Any}
 
@@ -58,19 +59,26 @@ mutable struct FieldMesh
                        field_scale=get(metadata, "fieldScale", 1.0), rf_phase=get(metadata, "RFphase", 0.0),
                        component_units=Dict{Symbol,PMDUnit}())
         _check_field_components(geometry, grid_size, components, component_units)
-        profiles = Dict{Symbol, Array{<:Number,3}}()
-        for (name, data) in components
-            # Physical writes can be fractional, and RF writes can change either quadrature.
-            T = float(eltype(data))
-            sample_type = iszero(harmonic) ? T : complex(T)
-            profiles[name] = convert(Array{sample_type,3}, data)
-        end
+        all(>(0), grid_size) || throw(ArgumentError("Field grid sizes must be positive"))
+        all(i -> grid_size[i] == 1 || grid_spacing[i] > 0, 1:3) ||
+            throw(ArgumentError("Non-singleton field grid axes require positive spacing"))
+        names = Tuple(name for name in _native_components(geometry) if haskey(components, name))
+        lanes = map(name -> something(findfirst(==(name), names), 0), _native_components(geometry))
+        arrays = map(name -> components[name], names)
+        T = isempty(arrays) ? Float64 : promote_type(map(a -> float(eltype(a)), arrays)...)
+        T = iszero(harmonic) ? T : complex(T)
+        W = real(T)
+        N = length(names)
+        samples = _pack_samples(T, arrays, grid_size)
+        modes = map(n -> n == 1 ? Interpolations.NoInterp() :
+                                 Interpolations.BSpline(Interpolations.Linear()), size(samples))
+        itp = Interpolations.interpolate!(W, samples, modes)
         file_attrs = merge(Dict{String,Any}("gridLowerBound" => [0, 0, 0]), metadata)
         delete!(file_attrs, "fieldScale")
         delete!(file_attrs, "RFphase")
-        return new(geometry, AXIS_LABELS_FROM_GEOMETRY[geometry], grid_origin, grid_spacing,
+        return new{N,T,W,typeof(itp)}(geometry, AXIS_LABELS_FROM_GEOMETRY[geometry], grid_origin, grid_spacing,
                    grid_size, ele_anchor_pt, harmonic, fundamental_frequency, field_scale, rf_phase,
-                   profiles, component_units, file_attrs)
+                   itp, names, lanes, Dict{Symbol,PMDUnit}(component_units), file_attrs)
     end
 end
 
@@ -87,71 +95,106 @@ function _check_field_components(geometry, grid_size, components, component_unit
     end
 end
 
-struct PhysicalFieldView{T,A} <: AbstractArray{T,3}
-    mesh::FieldMesh
-    component::Symbol
-    samples::A
+# interpolate! keeps the packed samples as its coefficients for linear and
+# singleton axes. Component views always access this same array.
+function _pack_samples(::Type{T}, arrays::NTuple{N,Any}, dims) where {T,N}
+    samples = Array{SVector{N,T},3}(undef, dims)
+    for i in eachindex(samples)
+        @inbounds samples[i] = SVector{N,T}(map(a -> a[i], arrays))
+    end
+    return samples
 end
 
-Base.size(v::PhysicalFieldView) = v.mesh.grid_size
-Base.IndexStyle(::Type{<:PhysicalFieldView}) = IndexLinear()
-_samples(v::PhysicalFieldView) = v.samples
-_samples(v::PhysicalFieldView{T,Nothing}) where {T} = get(v.mesh.components, v.component, nothing)
-function _field_gain(v::PhysicalFieldView{T}) where {T}
-    unit = get(v.mesh.component_units, v.component, nothing)
-    scale = v.mesh.field_scale * (isnothing(unit) ? 1.0 : unit.scale)
-    phase = v.mesh.rf_phase
-    iszero(phase) && return scale
-    # A retained real view of a static map continues to give the in-phase field.
-    return T <: Real ? scale * cospi(2 * phase) : scale * cispi(-2 * phase)
+_field_samples(fm::FieldMesh) = Interpolations.coefficients(fm.interpolator)
+_sample_type(::FieldMesh{N,T}) where {N,T} = T
+_weight_type(::FieldMesh{N,T,W}) where {N,T,W} = W
+
+function _component_index(fm::FieldMesh, name::Symbol)
+    i = findfirst(==(name), _native_components(fm.geometry))
+    isnothing(i) && throw(ArgumentError("$name is not a native $(fm.geometry) field component"))
+    return i
 end
 
-@inline function Base.getindex(v::PhysicalFieldView{T}, i::Int) where {T}
+struct FieldComponentView{T,Raw,M} <: AbstractArray{T,3}
+    mesh::M
+    name::Symbol
+    lane::Int
+end
+
+Base.size(v::FieldComponentView) = v.mesh.grid_size
+Base.IndexStyle(::Type{<:FieldComponentView}) = IndexLinear()
+
+function _field_gain(fm, name, ::Type{T}, phase) where {T}
+    unit = get(fm.component_units, name, nothing)
+    scale = real(T)(fm.field_scale * (isnothing(unit) ? 1 : unit.scale))
+    return scale * phase
+end
+
+_map_phase(fm, ::Type{T}) where {T} =
+    T <: Real ? T(cospi(2 * fm.rf_phase)) : T(cispi(-2 * fm.rf_phase))
+
+@inline function Base.getindex(v::FieldComponentView{T,Raw}, i::Int) where {T,Raw}
     @boundscheck checkbounds(v, i)
-    samples = _samples(v)
-    isnothing(samples) && return zero(eltype(v))
-    value = @inbounds samples[i]
+    iszero(v.lane) && return zero(T)
+    value = @inbounds _field_samples(v.mesh)[i][v.lane]
+    Raw && return value
     profile = is_static(v.mesh) ? real(value) : value
-    return convert(T, _field_gain(v) * profile)
+    return _field_gain(v.mesh, v.name, T, _map_phase(v.mesh, T)) * profile
 end
 
-function Base.setindex!(v::PhysicalFieldView, value, i::Int)
+function Base.setindex!(v::FieldComponentView{T,Raw}, value, i::Int) where {T,Raw}
     @boundscheck checkbounds(v, i)
-    gain = _field_gain(v)
-    if iszero(gain)
+    if iszero(v.lane)
         iszero(value) && return value
-        throw(ArgumentError("Set a nonzero field scale before writing a nonzero physical field, or edit fm.components directly"))
+        throw(ArgumentError("Include $(v.name) when constructing the FieldMesh to write it"))
     end
-    samples = _samples(v)
-    if isnothing(samples)
-        iszero(value) && return value
-        samples = v.mesh.components[v.component] =
-            zeros(is_static(v.mesh) ? Float64 : ComplexF64, size(v))
+    samples = _field_samples(v.mesh)
+    node = @inbounds samples[i]
+    if Raw
+        sample = value
+    else
+        gain = _field_gain(v.mesh, v.name, T, _map_phase(v.mesh, T))
+        if iszero(gain)
+            iszero(value) && return value
+            throw(ArgumentError("Edit raw_component or restore a nonzero physical field scale"))
+        end
+        sample = value / gain
+        if is_static(v.mesh)
+            isreal(sample) || throw(InexactError(:setindex!, real(T), sample))
+            old = node[v.lane]
+            sample = old isa Real ? real(sample) : complex(real(sample), imag(old))
+        end
     end
-    sample = value / gain
-    if is_static(v.mesh) && eltype(samples) <: Complex
-        # Static files can store a complex record. Only its real channel is physical.
-        sample = complex(convert(real(eltype(samples)), sample), imag(samples[i]))
-    end
-    samples[i] = sample
+    @inbounds samples[i] = Base.setindex(node, convert(_sample_type(v.mesh), sample), v.lane)
     return value
 end
 
+"""
+    raw_component(fm::FieldMesh, name::Symbol)
+
+Writable view of a stored component before applying units, field scale or phase.
+The component must be present in the mesh.
+"""
+function raw_component(fm::FieldMesh, name::Symbol)
+    lane = fm.component_lanes[_component_index(fm, name)]
+    iszero(lane) && throw(KeyError(name))
+    return FieldComponentView{_sample_type(fm),true,typeof(fm)}(fm, name, lane)
+end
+
 function _field_component(fm::FieldMesh, name::Symbol)
-    name in _native_components(fm.geometry) ||
-        throw(ArgumentError("$name is not a native $(fm.geometry) field component"))
-    samples = get(fm.components, name, nothing)
-    T = is_static(fm) && iszero(fm.rf_phase) ? Float64 : ComplexF64
-    return PhysicalFieldView{T,typeof(samples)}(fm, name, samples)
+    lane = fm.component_lanes[_component_index(fm, name)]
+    W = _weight_type(fm)
+    T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
+    return FieldComponentView{T,false,typeof(fm)}(fm, name, lane)
 end
 
 function Base.getproperty(fm::FieldMesh, name::Symbol)
-    hasfield(FieldMesh, name) && return getfield(fm, name)
+    hasfield(typeof(fm), name) && return getfield(fm, name)
     return _field_component(fm, name)
 end
 
 Base.propertynames(fm::FieldMesh, private::Bool=false) =
-    (fieldnames(FieldMesh)..., _native_components(fm.geometry)...)
+    (fieldnames(typeof(fm))..., _native_components(fm.geometry)...)
 
 # ── Constructors ──────────────────────────────────────────────────────────
 
@@ -322,7 +365,7 @@ is_static(fm::FieldMesh) = fm.harmonic == 0
 True if there are no non-zero magnetic field components.
 """
 function is_pure_electric(fm::FieldMesh)
-    return all(k -> !startswith(string(k), "B") || all(iszero, _field_component(fm, k)), keys(fm.components))
+    return all(k -> !startswith(string(k), "B") || all(iszero, _field_component(fm, k)), fm.component_names)
 end
 
 """
@@ -331,7 +374,7 @@ end
 True if there are no non-zero electric field components.
 """
 function is_pure_magnetic(fm::FieldMesh)
-    return all(k -> !startswith(string(k), "E") || all(iszero, _field_component(fm, k)), keys(fm.components))
+    return all(k -> !startswith(string(k), "E") || all(iszero, _field_component(fm, k)), fm.component_names)
 end
 
 """
@@ -346,49 +389,58 @@ function field_magnitude(fm::FieldMesh, field::Symbol)
     return hypot.(a, b, c)
 end
 
-"""
-    interpolator(fm::FieldMesh, component::Symbol)
-    interpolator(fm::FieldMesh, data::AbstractArray{<:Number,3})
-
-Build a reusable linear interpolator for a physical field component or an array
-on the same grid, such as `abs.(fm.Ez)`. Call it as `itp(x, y, z)`
-for rectangular meshes or `itp(r, theta, z)` for cylindrical meshes. A
-singleton axis accepts only its stored coordinate. Queries outside the grid
-throw `BoundsError`.
-
-Rebuild the interpolator after changing the mesh.
-"""
-interpolator(fm::FieldMesh, component::Symbol) = interpolator(fm, _field_component(fm, component))
-
-function interpolator(fm::FieldMesh, data::AbstractArray{<:Number,3})
-    size(data) == fm.grid_size || throw(DimensionMismatch("field array must match grid size $(fm.grid_size)"))
-    ranges = ntuple(i -> _axis_range(fm, i), 3)
-    singleton = map(r -> length(r) == 1, ranges)
-    modes = map(s -> s ? Interpolations.NoInterp() :
-                         Interpolations.BSpline(Interpolations.Linear()), singleton)
-    grid = ntuple(3) do i
-        singleton[i] ? axes(data, i) : ranges[i]
+# Keep the interpolator in index coordinates so shifting the grid does not
+# rebuild it. Check the physical domain before rounding indices to the weight type.
+@inline function _sample_grid(fm::FieldMesh, point)
+    W = _weight_type(fm)
+    indices = ntuple(3) do i
+        lo = fm.grid_origin[i]
+        hi = last(_axis_range(fm, i))
+        x = point[i]
+        lo <= x <= hi || throw(BoundsError(fm, point))
+        n = fm.grid_size[i]
+        n == 1 && return one(W)
+        return x == hi ? W(n) : W(1 + (x - lo) / fm.grid_spacing[i])
     end
-    itp = Interpolations.scale(Interpolations.interpolate(data, modes), grid...)
-    return function (x::Real, y::Real, z::Real)
-        point = (x, y, z)
-        indices = ntuple(3) do i
-            singleton[i] || return point[i]
-            point[i] == first(ranges[i]) || throw(BoundsError(itp, point))
-            return 1
-        end
-        return itp(indices...)
-    end
+    return fm.interpolator(indices...)
 end
 
 """
-    interpolate(fm::FieldMesh, component_or_array, point::NTuple{3,Real})
+    interpolate(fm::FieldMesh, point::NTuple{3,Real})
 
-Linearly interpolate a field at one point in the mesh's native coordinates.
-Use `interpolator` to evaluate multiple points without rebuilding.
+Linearly sample all six field components in native E-then-B order. Returns
+scaled values (phasors for a time-varying map). Missing components are zero.
+Queries outside the grid throw BoundsError.
 """
-interpolate(fm::FieldMesh, component_or_array, point::NTuple{3,Real}) =
-    interpolator(fm, component_or_array)(point...)
+function interpolate(fm::FieldMesh, point::NTuple{3,Real})
+    W = _weight_type(fm)
+    T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
+    return _interpolate_field(fm, point, T, _map_phase(fm, T))
+end
+
+"""
+    field_at(fm::FieldMesh, point::NTuple{3,Real}, t::Real)
+
+Return the six instantaneous real field components. For a time-varying map,
+time is in seconds relative to the map's phase reference.
+"""
+function field_at(fm::FieldMesh, point::NTuple{3,Real}, t::Real)
+    W = _weight_type(fm)
+    is_static(fm) && return _interpolate_field(fm, point, W, _map_phase(fm, W))
+    phase = W(-2 * (frequency(fm) * t + fm.rf_phase))
+    return map(real, _interpolate_field(fm, point, Complex{W}, cispi(phase)))
+end
+
+function _interpolate_field(fm, point, ::Type{T}, phase) where {T}
+    names = _native_components(fm.geometry)
+    values = _sample_grid(fm, point)
+    return ntuple(6) do i
+        lane = fm.component_lanes[i]
+        iszero(lane) && return zero(T)
+        profile = is_static(fm) ? real(values[lane]) : values[lane]
+        return convert(T, _field_gain(fm, names[i], T, phase) * profile)
+    end
+end
 
 # ── I/O ───────────────────────────────────────────────────────────────────
 
@@ -406,7 +458,8 @@ function _field_write_data(fm::FieldMesh)
         "RFphase" => fm.rf_phase,
         "fieldScale" => fm.field_scale,
     ))
-    return _field_write_data(attrs, fm.components, fm.component_units)
+    components = Dict(name => collect(raw_component(fm, name)) for name in fm.component_names)
+    return _field_write_data(attrs, components, fm.component_units)
 end
 
 """
@@ -451,8 +504,8 @@ function Base.:(==)(a::FieldMesh, b::FieldMesh)
     for name in _native_components(a.geometry)
         default_unit = pg_units(String(name))
         get(a.component_units, name, default_unit) == get(b.component_units, name, default_unit) || return false
-        x = get(a.components, name, nothing)
-        y = get(b.components, name, nothing)
+        x = name in a.component_names ? raw_component(a, name) : nothing
+        y = name in b.component_names ? raw_component(b, name) : nothing
         x === y && continue
         if isnothing(x) || isnothing(y)
             all(iszero, something(x, y)) || return false
@@ -465,6 +518,7 @@ end
 
 Base.copy(fm::FieldMesh) = FieldMesh(;
     fm.geometry, fm.grid_origin, fm.grid_spacing, fm.grid_size, fm.ele_anchor_pt,
-    fm.harmonic, fm.fundamental_frequency, components=deepcopy(fm.components),
+    fm.harmonic, fm.fundamental_frequency,
+    components=Dict(name => raw_component(fm, name) for name in fm.component_names),
     fm.field_scale, fm.rf_phase, component_units=copy(fm.component_units), metadata=deepcopy(fm.metadata),
 )

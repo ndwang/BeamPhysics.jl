@@ -130,8 +130,9 @@ is_static
 is_pure_electric
 is_pure_magnetic
 field_magnitude
-interpolator
+raw_component
 interpolate
+field_at
 set_min!
 set_max!
 write_fieldmesh
