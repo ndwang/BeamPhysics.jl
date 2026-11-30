@@ -406,28 +406,28 @@ end
 end
 
 """
-    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase_turns=nothing)
+    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
 
 Linearly sample all six field components in native E-then-B order, in physical
 units with the map's stored phase applied. With neither keyword, return the
 sampled values, including complex amplitudes for RF maps. With `time` (seconds
-relative to the map's reference time) or `phase_turns` (phase advance in cycles
+relative to the map's reference time) or `phase` (phase advance in cycles
 from that reference), return the instantaneous real field. Static fields do not
 vary with time or phase. Specify at most one keyword.
 
 Missing components are zero. Queries outside the grid throw `BoundsError`.
 """
-function field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase_turns=nothing)
-    isnothing(time) || isnothing(phase_turns) ||
-        throw(ArgumentError("Specify time or phase_turns, not both"))
+function field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
+    isnothing(time) || isnothing(phase) ||
+        throw(ArgumentError("Specify time or phase, not both"))
     W = _weight_type(fm)
-    if isnothing(time) && isnothing(phase_turns)
+    if isnothing(time) && isnothing(phase)
         T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
         return _interpolate_field(fm, position, T, _map_phase(fm, T))
     end
     is_static(fm) && return _interpolate_field(fm, position, W, _map_phase(fm, W))
 
-    advance = isnothing(time) ? phase_turns : frequency(fm) * time
+    advance = isnothing(time) ? phase : frequency(fm) * time
     rotation = _map_phase(fm, Complex{W}) * Complex{W}(cispi(-2 * advance))
     return map(real, _interpolate_field(fm, position, Complex{W}, rotation))
 end

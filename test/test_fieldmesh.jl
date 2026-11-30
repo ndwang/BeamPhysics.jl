@@ -328,9 +328,9 @@ end
     @test @inferred(field_at(rf, position; time=0)) === (0f0, 0f0, 0f0, 0f0, 0f0, 4f0)
     t = 1.25e-9
     @test field_at(rf, position; time=t) ===
-          field_at(rf, position; phase_turns=0.25f0) ===
+          field_at(rf, position; phase=0.25f0) ===
           (0f0, 0f0, 0f0, 0f0, 0f0, -3f0)
-    @test field_at(static, (0.5, 0.5, -0.5); phase_turns=0.25f0) ===
+    @test field_at(static, (0.5, 0.5, -0.5); phase=0.25f0) ===
           (4.5f0, 0f0, 0f0, 0f0, 0f0, 9f0)
-    @test_throws ArgumentError field_at(rf, position; time=t, phase_turns=0.25f0)
+    @test_throws ArgumentError field_at(rf, position; time=t, phase=0.25f0)
 end
