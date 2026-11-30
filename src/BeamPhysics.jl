@@ -3,6 +3,7 @@ module BeamPhysics
 # External dependencies
 using HDF5
 import Interpolations
+using StaticArrays: SVector
 using StatsBase: weights
 using LinearAlgebra: det
 using AtomicAndPhysicalConstants: Species, massof, chargeof, C_LIGHT, EV_PER_J, J_PER_EV, H_BAR
@@ -21,7 +22,7 @@ include("plotting.jl")
 # Export key types and constructors
 export Species, ParticleGroup, ParticleGroupView, single_particle
 export FieldMesh, write_fieldmesh
-export interpolator, interpolate
+export raw_component, field_at
 export axis_index, mins, maxs, deltas, coord_vec, coord_vecs
 export frequency, field_magnitude
 export is_static, is_pure_electric, is_pure_magnetic

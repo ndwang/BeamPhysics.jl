@@ -67,14 +67,14 @@ A view of an unphased static map has real elements. If you then apply a phase
 to that map, the retained view gives the real part. Access the component again
 to get its full complex values.
 
-For a component present in the file, `fm.components[:Ez]` holds the unscaled
+For a component present in the file, `raw_component(fm, :Ez)` holds the unscaled
 profile in its original units, and `fm.component_units[:Ez].scale` gives its
 conversion factor to V/m. Changing the declared unit reinterprets the stored
 samples immediately, including through previously obtained views.
 A physical edit updates the corresponding unscaled
 sample. Changing `fm.field_scale` or `fm.rf_phase` leaves the profile intact.
 At zero scale all physical samples are zero. To edit the profile then, use
-`fm.components[:Ez]` directly or restore a nonzero scale before editing `fm.Ez`.
+`raw_component(fm, :Ez)` directly or restore a nonzero scale before editing `fm.Ez`.
 
 For example, to reduce the stored longitudinal electric field by 2% across
 one transverse plane of an RF cavity, edit that plane in the profile array.
@@ -82,7 +82,7 @@ This also works with the cavity switched off.
 
 ```julia
 k = cld(fm.grid_size[3], 2)     # middle z plane
-fm.components[:Ez][:, :, k] .*= 0.98
+raw_component(fm, :Ez)[:, :, k] .*= 0.98
 ```
 
 ## Grid Information
@@ -122,25 +122,34 @@ the azimuthal magnetic component is zero, so only `Br` and `Bz` enter:
 
 ```julia
 fm = FieldMesh(joinpath(pkgdir(BeamPhysics), "test", "lcls2_solenoid_fieldmesh.h5"))
-br = interpolator(fm, :Br)
-bz = interpolator(fm, :Bz)
 theta_grid = only(coord_vec(fm, :theta))
 
 x, y, z = 0.012, 0.016, -0.04  # particle position [m]
 radius = hypot(x, y)
 azimuth = atan(y, x)
-radial_field = br(radius, theta_grid, z)
-Bx = radial_field * cos(azimuth)
-By = radial_field * sin(azimuth)
-Bz = bz(radius, theta_grid, z)
+_, _, _, Br, _, Bz = field_at(fm, (radius, theta_grid, z))
+Bx = Br * cos(azimuth)
+By = Br * sin(azimuth)
 ```
 
-For a single sample use `interpolate(fm, :Bz, (radius, theta_grid, z))`.
-Rebuild a reusable interpolator after changing the profile, scale, phase, or grid.
-Both [`interpolator`](@ref) and [`interpolate`](@ref) also accept grid arrays.
-For a complex RF map, `interpolate(fm, abs.(fm.Ez), point)` interpolates the
-amplitude of the grid samples. Use `abs(interpolate(fm, :Ez, point))` for the
-amplitude of the interpolated complex field.
+Each mesh owns one packed grid through its linear interpolator. Component edits
+and grid shifts are visible immediately. No separate preparation is needed to
+sample a mesh. Components not supplied to the constructor are read as zero;
+include a zero-filled component if you intend to edit it later.
+
+```julia
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, position)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, position; time=t)
+Ex, Ey, Ez, Bx, By, Bz = field_at(fm, position; phase=frequency(fm) * t)
+```
+
+Pass `position` as a tuple in the mesh’s native coordinates: `(x, y, z)` for a
+rectangular mesh or `(r, θ, z)` for a cylindrical mesh. Without keywords,
+`field_at` returns samples with units, scale, and stored phase applied. An RF map returns
+complex phasors. With either `time` in seconds or `phase` in cycles
+relative to the map's phase reference, it returns instantaneous real fields.
+Static fields are independent of time and phase. A rectangular slice plot
+applies its transform after sampling (for example, taking the phasor magnitude).
 
 ## Field Properties
 

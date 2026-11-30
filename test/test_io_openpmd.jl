@@ -53,8 +53,8 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
         ex = [100i + 10j + k + im*(1+i-2k) for i in 0:1, j in 0:2, k in 0:3]
         @test fm.Ex ≈ ex .* (-2im)
         @test fm.Bz ≈ fill((3 + 2im) * (-2im), size(ex))
-        @test fm.components[:Ex] == ex
-        @test fm.components[:Bz] == fill(3 + 2im, size(ex))
+        @test raw_component(fm, :Ex) == ex
+        @test raw_component(fm, :Bz) == fill(3 + 2im, size(ex))
         @test fm.field_scale == 2
         @test fm.rf_phase == 0.25
         @test fm.metadata["gridLowerBound"] == [-1, 2, 3]
@@ -117,9 +117,9 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
                 attrs(g)["fieldScale"] = 0.0
             end
             fm = FieldMesh(file)
-            expected = copy(fm.components[:Ex])
+            expected = copy(raw_component(fm, :Ex))
             expected[1, 1, 2] *= 0.98
-            fm.components[:Ex][1, 1, 2] *= 0.98
+            raw_component(fm, :Ex)[1, 1, 2] *= 0.98
             @test any(!iszero, expected)
             @test all(iszero, fm.Ex)
             @test_throws ArgumentError fm.Ex[1, 1, 1] = 1 + 2im
@@ -127,7 +127,7 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
             write_fieldmesh(file, fm)
             restored = FieldMesh(file)
             @test restored.field_scale == 0.0
-            @test restored.components[:Ex] == expected
+            @test raw_component(restored, :Ex) == expected
             @test all(iszero, restored.Ex)
             restored.field_scale = 2.0
             @test restored.Ex ≈ -2im .* expected
@@ -146,8 +146,8 @@ const _FIELD_FILE    = joinpath(@__DIR__, "lcls2_solenoid_fieldmesh.h5")
             file = joinpath(dir, "field.h5")
             write_fieldmesh(file, fm)
             restored = FieldMesh(file)
-            @test restored.components[:Bz] == samples
-            @test eltype(restored.components[:Bz]) === ComplexF32
+            @test raw_component(restored, :Bz) == samples
+            @test eltype(raw_component(restored, :Bz)) === ComplexF32
             @test restored.Bz ≈ real.(samples) .* (0.37 * 1e-3)
             @test restored.component_units[:Bz].symbol == "mT"
             @test restored.component_units[:Bz].scale == 1e-3
