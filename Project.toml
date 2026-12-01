@@ -1,7 +1,7 @@
 name = "BeamPhysics"
 uuid = "f85cbb92-938a-4877-a34b-92f8b55ab56a"
 authors = ["ndwang <ndwang3@gmail.com>"]
-version = "0.3.0"
+version = "0.3.1"
 
 [deps]
 Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
