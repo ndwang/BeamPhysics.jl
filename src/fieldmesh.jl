@@ -5,11 +5,11 @@ const AXIS_LABELS_FROM_GEOMETRY = Dict(
     "cylindrical" => (:r, :theta, :z),
 )
 
-function _native_components(geometry)
-    geometry == "rectangular" && return (:Ex, :Ey, :Ez, :Bx, :By, :Bz)
-    geometry == "cylindrical" && return (:Er, :Etheta, :Ez, :Br, :Btheta, :Bz)
-    throw(ArgumentError("Unknown field geometry: $geometry"))
-end
+_native_components(::Val{:rectangular}) = (:Ex, :Ey, :Ez, :Bx, :By, :Bz)
+_native_components(::Val{:cylindrical}) = (:Er, :Etheta, :Ez, :Br, :Btheta, :Bz)
+_native_components(::Val{G}) where {G} = throw(ArgumentError("Unknown field geometry: $G"))
+_geometry_name(::Val{:rectangular}) = "rectangular"
+_geometry_name(::Val{:cylindrical}) = "cylindrical"
 
 """
     FieldMesh(filename::AbstractString)
@@ -37,8 +37,7 @@ fm.Bz               # physical longitudinal magnetic field [T]
 coord_vec(fm, :z)   # grid coordinates [m]
 ```
 """
-mutable struct FieldMesh{N,T,W,I}
-    const geometry::String
+mutable struct FieldMesh{N,T,W,I,G}
     const axis_labels::NTuple{3, Symbol}
     grid_origin::NTuple{3, Float64}
     grid_spacing::NTuple{3, Float64}
@@ -58,12 +57,16 @@ mutable struct FieldMesh{N,T,W,I}
                        ele_anchor_pt, harmonic, fundamental_frequency, metadata=Dict{String,Any}(),
                        field_scale=get(metadata, "fieldScale", 1.0), rf_phase=get(metadata, "RFphase", 0.0),
                        component_units=Dict{Symbol,PMDUnit}())
-        _check_field_components(geometry, grid_size, components, component_units)
+        axes = get(AXIS_LABELS_FROM_GEOMETRY, geometry, nothing)
+        isnothing(axes) && throw(ArgumentError("Unknown field geometry: $geometry"))
+        G = Symbol(geometry)
+        native = _native_components(Val(G))
+        _check_field_components(geometry, grid_size, components, component_units, native)
         all(>(0), grid_size) || throw(ArgumentError("Field grid sizes must be positive"))
         all(i -> grid_size[i] == 1 || grid_spacing[i] > 0, 1:3) ||
             throw(ArgumentError("Non-singleton field grid axes require positive spacing"))
-        names = Tuple(name for name in _native_components(geometry) if haskey(components, name))
-        lanes = map(name -> something(findfirst(==(name), names), 0), _native_components(geometry))
+        names = Tuple(name for name in native if haskey(components, name))
+        lanes = map(name -> something(findfirst(==(name), names), 0), native)
         arrays = map(name -> components[name], names)
         T = isempty(arrays) ? Float64 : promote_type(map(a -> float(eltype(a)), arrays)...)
         T = iszero(harmonic) ? T : complex(T)
@@ -76,14 +79,14 @@ mutable struct FieldMesh{N,T,W,I}
         file_attrs = merge(Dict{String,Any}("gridLowerBound" => [0, 0, 0]), metadata)
         delete!(file_attrs, "fieldScale")
         delete!(file_attrs, "RFphase")
-        return new{N,T,W,typeof(itp)}(geometry, AXIS_LABELS_FROM_GEOMETRY[geometry], grid_origin, grid_spacing,
+        return new{N,T,W,typeof(itp),G}(axes, grid_origin, grid_spacing,
                    grid_size, ele_anchor_pt, harmonic, fundamental_frequency, field_scale, rf_phase,
                    itp, names, lanes, Dict{Symbol,PMDUnit}(component_units), file_attrs)
     end
 end
 
-function _check_field_components(geometry, grid_size, components, component_units)
-    native = _native_components(geometry)
+function _check_field_components(geometry, grid_size, components, component_units,
+                                 native=_native_components(Val(Symbol(geometry))))
     for (name, data) in components
         name in native || throw(ArgumentError("$name is not a native $geometry field component"))
         size(data) == grid_size || throw(DimensionMismatch("$name has size $(size(data)); expected $grid_size"))
@@ -106,11 +109,13 @@ function _pack_samples(::Type{T}, arrays::NTuple{N,Any}, dims) where {T,N}
 end
 
 _field_samples(fm::FieldMesh) = Interpolations.coefficients(fm.interpolator)
+_mesh_geometry(::FieldMesh{N,T,W,I,G}) where {N,T,W,I,G} = Val(G)
+_native_components(fm::FieldMesh) = _native_components(_mesh_geometry(fm))
 _sample_type(::FieldMesh{N,T}) where {N,T} = T
 _weight_type(::FieldMesh{N,T,W}) where {N,T,W} = W
 
 function _component_index(fm::FieldMesh, name::Symbol)
-    i = findfirst(==(name), _native_components(fm.geometry))
+    i = findfirst(==(name), _native_components(fm))
     isnothing(i) && throw(ArgumentError("$name is not a native $(fm.geometry) field component"))
     return i
 end
@@ -189,12 +194,13 @@ function _field_component(fm::FieldMesh, name::Symbol)
 end
 
 function Base.getproperty(fm::FieldMesh, name::Symbol)
+    name === :geometry && return _geometry_name(_mesh_geometry(fm))
     hasfield(typeof(fm), name) && return getfield(fm, name)
     return _field_component(fm, name)
 end
 
 Base.propertynames(fm::FieldMesh, private::Bool=false) =
-    (fieldnames(typeof(fm))..., _native_components(fm.geometry)...)
+    (:geometry, fieldnames(typeof(fm))..., _native_components(fm)...)
 
 # ── Constructors ──────────────────────────────────────────────────────────
 
@@ -389,24 +395,59 @@ function field_magnitude(fm::FieldMesh, field::Symbol)
     return hypot.(a, b, c)
 end
 
-# Keep the interpolator in index coordinates so shifting the grid does not
-# rebuild it. Check the physical domain before rounding indices to the weight type.
-@inline function _sample_grid(fm::FieldMesh, position)
-    W = _weight_type(fm)
-    indices = ntuple(3) do i
-        lo = fm.grid_origin[i]
-        hi = last(_axis_range(fm, i))
-        x = position[i]
-        lo <= x <= hi || throw(BoundsError(fm, position))
-        n = fm.grid_size[i]
-        n == 1 && return one(W)
-        return x == hi ? W(n) : W(1 + (x - lo) / fm.grid_spacing[i])
-    end
-    return fm.interpolator(indices...)
+# Numerical data for sampling. Adapt moves only the interpolator's storage.
+struct _FieldMeshData{G,I,W,P}
+    interpolator::I
+    grid_origin::NTuple{3,Float64}
+    grid_spacing::NTuple{3,Float64}
+    grid_size::NTuple{3,Int}
+    grid_max::NTuple{3,Float64}
+    component_lanes::NTuple{6,Int}
+    component_scale::NTuple{6,W}
+    frequency::Float64
+    map_phase::P
+    static::Bool
 end
 
+function _field_mesh_data(fm::FieldMesh{N,T,W,I,G}) where {N,T,W,I,G}
+    static = is_static(fm)
+    phase = static && iszero(fm.rf_phase) ? one(W) : _map_phase(fm, Complex{W})
+    names = _native_components(fm)
+    scale = map(name -> _field_gain(fm, name, W, one(W)), names)
+    return _FieldMeshData{G,I,W,typeof(phase)}(
+        fm.interpolator, fm.grid_origin, fm.grid_spacing, fm.grid_size, maxs(fm),
+        fm.component_lanes, scale, frequency(fm), phase, static)
+end
+
+Adapt.adapt_structure(to, fm::FieldMesh) = Adapt.adapt(to, _field_mesh_data(fm))
+
+function Adapt.adapt_structure(to, m::_FieldMeshData{G,I,W,P}) where {G,I,W,P}
+    itp = Adapt.adapt(to, m.interpolator)
+    return _FieldMeshData{G,typeof(itp),W,P}(
+        itp, m.grid_origin, m.grid_spacing, m.grid_size, m.grid_max,
+        m.component_lanes, m.component_scale, m.frequency, m.map_phase, m.static)
+end
+
+# Check physical bounds before rounding indices to the interpolator's weight type.
+@inline function _grid_index(m::_FieldMeshData{G,I,W}, x, i, zero_outside) where {G,I,W}
+    lo = m.grid_origin[i]
+    hi = m.grid_max[i]
+    if !(lo <= x <= hi)
+        zero_outside && return zero(W)
+        throw(BoundsError())
+    end
+    n = m.grid_size[i]
+    n == 1 && return one(W)
+    return x == hi ? W(n) : W(1 + (x - lo) / m.grid_spacing[i])
+end
+
+@inline function _sample_grid(m::_FieldMeshData, position, zero_outside)
+    indices = ntuple(i -> _grid_index(m, position[i], i, zero_outside), Val(3))
+    zero_outside && any(iszero, indices) && return zero(eltype(m.interpolator))
+    return @inbounds m.interpolator(indices...)
+end
 """
-    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
+    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing, zero_outside::Bool=false)
 
 Linearly sample all six field components in native E-then-B order, in physical
 units with the map's stored phase applied. With neither keyword, return the
@@ -415,34 +456,77 @@ relative to the map's reference time) or `phase` (phase advance in cycles
 from that reference), return the instantaneous real field. Static fields do not
 vary with time or phase. Specify at most one keyword.
 
-Missing components are zero. Queries outside the grid throw `BoundsError`.
+Missing components are zero. Queries outside the grid throw `BoundsError` by default; pass `zero_outside=true` to return six zeros instead.
 """
-function field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
+function field_at(fm::FieldMesh{N,T,W}, position::NTuple{3,Real};
+                  time=nothing, phase=nothing, zero_outside::Bool=false) where {N,T,W}
+    values = field_at(_field_mesh_data(fm), position; time, phase, zero_outside)
+    return isnothing(time) && isnothing(phase) ? values : values::NTuple{6,W}
+end
+
+@inline function field_at(m::_FieldMeshData{G,I,W}, position::NTuple{3,Real};
+                          time=nothing, phase=nothing, zero_outside::Bool=false) where {G,I,W}
     isnothing(time) || isnothing(phase) ||
         throw(ArgumentError("Specify time or phase, not both"))
-    W = _weight_type(fm)
     if isnothing(time) && isnothing(phase)
-        T = is_static(fm) && iszero(fm.rf_phase) ? W : Complex{W}
-        return _interpolate_field(fm, position, T, _map_phase(fm, T))
+        return _interpolate_field(m, position, m.map_phase, zero_outside)
     end
-    is_static(fm) && return _interpolate_field(fm, position, W, _map_phase(fm, W))
+    m.static && return _interpolate_field(m, position, real(m.map_phase), zero_outside)
 
-    advance = isnothing(time) ? phase : frequency(fm) * time
-    rotation = _map_phase(fm, Complex{W}) * Complex{W}(cispi(-2 * advance))
-    return map(real, _interpolate_field(fm, position, Complex{W}, rotation))
+    advance = isnothing(time) ? phase : m.frequency * time
+    rotation = m.map_phase * Complex{W}(cispi(-2 * advance))
+    return map(real, _interpolate_field(m, position, rotation, zero_outside))
+end
+"""
+    field_at_cartesian(fm::FieldMesh, position; time=nothing, phase=nothing, zero_outside::Bool=false)
+
+Sample a map-local Cartesian position `(x, y, z)` and return components in
+Cartesian E-then-B order. Timing keywords and units match [`field_at`](@ref).
+A single angular plane represents all azimuths. On the axis of an axisymmetric
+map, the transverse components are zero. For a multi-plane map an on-axis
+query uses the first plane as the basis convention. No element placement or
+anchor shift is applied. Out-of-grid behavior matches [`field_at`](@ref).
+"""
+field_at_cartesian(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing, zero_outside::Bool=false) =
+    field_at_cartesian(_field_mesh_data(fm), position; time, phase, zero_outside)
+
+field_at_cartesian(fm::_FieldMeshData{:rectangular}, position::NTuple{3,Real};
+                   time=nothing, phase=nothing, zero_outside::Bool=false) =
+    field_at(fm, position; time, phase, zero_outside)
+
+function field_at_cartesian(fm::_FieldMeshData{:cylindrical,I,W}, position::NTuple{3,Real};
+                            time=nothing, phase=nothing, zero_outside::Bool=false) where {I,W}
+    x, y, z = position
+    r = hypot(x, y)
+    theta0 = fm.grid_origin[2]
+    if fm.grid_size[2] == 1
+        f = field_at(fm, (r, theta0, z); time, phase, zero_outside)
+        if iszero(r)
+            q = zero(f[3])
+            return (q, q, f[3], q, q, f[6])
+        end
+        c, s = W(x/r), W(y/r)
+    else
+        theta = iszero(r) ? theta0 : oftype(theta0, atan(y, x))
+        sampled_theta = theta0 <= theta <= fm.grid_max[2] ?
+                        theta : theta0 + mod(theta - theta0, 2pi)
+        f = field_at(fm, (r, sampled_theta, z); time, phase, zero_outside)
+        s, c = map(W, sincos(theta))
+    end
+    return (_rotate_cylindrical(f[1], f[2], f[3], c, s)...,
+            _rotate_cylindrical(f[4], f[5], f[6], c, s)...)
 end
 
-function _interpolate_field(fm, position, ::Type{T}, phase) where {T}
-    names = _native_components(fm.geometry)
-    values = _sample_grid(fm, position)
-    return ntuple(6) do i
-        lane = fm.component_lanes[i]
+@inline function _interpolate_field(m::_FieldMeshData, position, rotation::T, zero_outside) where {T}
+    values = _sample_grid(m, position, zero_outside)
+    return ntuple(Val(6)) do i
+        lane = m.component_lanes[i]
         iszero(lane) && return zero(T)
-        profile = is_static(fm) ? real(values[lane]) : values[lane]
-        return convert(T, _field_gain(fm, names[i], T, phase) * profile)
+        value = @inbounds values[lane]
+        profile = m.static ? real(value) : value
+        return T((m.component_scale[i] * rotation) * profile)
     end
 end
-
 # ── I/O ───────────────────────────────────────────────────────────────────
 
 function _field_write_data(fm::FieldMesh)
@@ -502,7 +586,7 @@ function Base.:(==)(a::FieldMesh, b::FieldMesh)
     a.fundamental_frequency == b.fundamental_frequency || return false
     a.field_scale == b.field_scale && a.rf_phase == b.rf_phase || return false
     a.metadata == b.metadata || return false
-    for name in _native_components(a.geometry)
+    for name in _native_components(a)
         default_unit = pg_units(String(name))
         get(a.component_units, name, default_unit) == get(b.component_units, name, default_unit) || return false
         x = name in a.component_names ? raw_component(a, name) : nothing

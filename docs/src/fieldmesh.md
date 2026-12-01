@@ -151,6 +151,13 @@ relative to the map's phase reference, it returns instantaneous real fields.
 Static fields are independent of time and phase. A rectangular slice plot
 applies its transform after sampling (for example, taking the phasor magnitude).
 
+For a Cartesian query on either map geometry, call
+`field_at_cartesian(fm, (x, y, z); time=t)`. The position is local to the map;
+the method returns `(Ex, Ey, Ez, Bx, By, Bz)` and accepts the same timing
+keywords as `field_at`. For an axisymmetric map it samples the single stored
+plane and orients the fields at the query azimuth. Use the coordinate and
+vector conversion utilities independently when working with native samples.
+
 ## Field Properties
 
 ```julia
