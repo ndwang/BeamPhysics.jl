@@ -429,21 +429,25 @@ function Adapt.adapt_structure(to, m::_FieldMeshData{G,I,W,P}) where {G,I,W,P}
 end
 
 # Check physical bounds before rounding indices to the interpolator's weight type.
-@inline function _grid_index(m::_FieldMeshData{G,I,W}, x, i) where {G,I,W}
+@inline function _grid_index(m::_FieldMeshData{G,I,W}, x, i, zero_outside) where {G,I,W}
     lo = m.grid_origin[i]
     hi = m.grid_max[i]
-    lo <= x <= hi || throw(BoundsError())
+    if !(lo <= x <= hi)
+        zero_outside && return zero(W)
+        throw(BoundsError())
+    end
     n = m.grid_size[i]
     n == 1 && return one(W)
     return x == hi ? W(n) : W(1 + (x - lo) / m.grid_spacing[i])
 end
 
-@inline function _sample_grid(m::_FieldMeshData, position)
-    indices = ntuple(i -> _grid_index(m, position[i], i), Val(3))
+@inline function _sample_grid(m::_FieldMeshData, position, zero_outside)
+    indices = ntuple(i -> _grid_index(m, position[i], i, zero_outside), Val(3))
+    zero_outside && any(iszero, indices) && return zero(eltype(m.interpolator))
     return @inbounds m.interpolator(indices...)
 end
 """
-    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing)
+    field_at(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing, zero_outside::Bool=false)
 
 Linearly sample all six field components in native E-then-B order, in physical
 units with the map's stored phase applied. With neither keyword, return the
@@ -452,51 +456,51 @@ relative to the map's reference time) or `phase` (phase advance in cycles
 from that reference), return the instantaneous real field. Static fields do not
 vary with time or phase. Specify at most one keyword.
 
-Missing components are zero. Queries outside the grid throw `BoundsError`.
+Missing components are zero. Queries outside the grid throw `BoundsError` by default; pass `zero_outside=true` to return six zeros instead.
 """
 function field_at(fm::FieldMesh{N,T,W}, position::NTuple{3,Real};
-                  time=nothing, phase=nothing) where {N,T,W}
-    values = field_at(_field_mesh_data(fm), position; time, phase)
+                  time=nothing, phase=nothing, zero_outside::Bool=false) where {N,T,W}
+    values = field_at(_field_mesh_data(fm), position; time, phase, zero_outside)
     return isnothing(time) && isnothing(phase) ? values : values::NTuple{6,W}
 end
 
 @inline function field_at(m::_FieldMeshData{G,I,W}, position::NTuple{3,Real};
-                          time=nothing, phase=nothing) where {G,I,W}
+                          time=nothing, phase=nothing, zero_outside::Bool=false) where {G,I,W}
     isnothing(time) || isnothing(phase) ||
         throw(ArgumentError("Specify time or phase, not both"))
     if isnothing(time) && isnothing(phase)
-        return _interpolate_field(m, position, m.map_phase)
+        return _interpolate_field(m, position, m.map_phase, zero_outside)
     end
-    m.static && return _interpolate_field(m, position, real(m.map_phase))
+    m.static && return _interpolate_field(m, position, real(m.map_phase), zero_outside)
 
     advance = isnothing(time) ? phase : m.frequency * time
     rotation = m.map_phase * Complex{W}(cispi(-2 * advance))
-    return map(real, _interpolate_field(m, position, rotation))
+    return map(real, _interpolate_field(m, position, rotation, zero_outside))
 end
 """
-    field_at_cartesian(fm::FieldMesh, position; time=nothing, phase=nothing)
+    field_at_cartesian(fm::FieldMesh, position; time=nothing, phase=nothing, zero_outside::Bool=false)
 
 Sample a map-local Cartesian position `(x, y, z)` and return components in
 Cartesian E-then-B order. Timing keywords and units match [`field_at`](@ref).
 A single angular plane represents all azimuths. On the axis of an axisymmetric
 map, the transverse components are zero. For a multi-plane map an on-axis
 query uses the first plane as the basis convention. No element placement or
-anchor shift is applied. Queries outside the sampled grid throw `BoundsError`.
+anchor shift is applied. Out-of-grid behavior matches [`field_at`](@ref).
 """
-field_at_cartesian(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing) =
-    field_at_cartesian(_field_mesh_data(fm), position; time, phase)
+field_at_cartesian(fm::FieldMesh, position::NTuple{3,Real}; time=nothing, phase=nothing, zero_outside::Bool=false) =
+    field_at_cartesian(_field_mesh_data(fm), position; time, phase, zero_outside)
 
 field_at_cartesian(fm::_FieldMeshData{:rectangular}, position::NTuple{3,Real};
-                   time=nothing, phase=nothing) =
-    field_at(fm, position; time, phase)
+                   time=nothing, phase=nothing, zero_outside::Bool=false) =
+    field_at(fm, position; time, phase, zero_outside)
 
 function field_at_cartesian(fm::_FieldMeshData{:cylindrical,I,W}, position::NTuple{3,Real};
-                            time=nothing, phase=nothing) where {I,W}
+                            time=nothing, phase=nothing, zero_outside::Bool=false) where {I,W}
     x, y, z = position
     r = hypot(x, y)
     theta0 = fm.grid_origin[2]
     if fm.grid_size[2] == 1
-        f = field_at(fm, (r, theta0, z); time, phase)
+        f = field_at(fm, (r, theta0, z); time, phase, zero_outside)
         if iszero(r)
             q = zero(f[3])
             return (q, q, f[3], q, q, f[6])
@@ -506,15 +510,15 @@ function field_at_cartesian(fm::_FieldMeshData{:cylindrical,I,W}, position::NTup
         theta = iszero(r) ? theta0 : oftype(theta0, atan(y, x))
         sampled_theta = theta0 <= theta <= fm.grid_max[2] ?
                         theta : theta0 + mod(theta - theta0, 2pi)
-        f = field_at(fm, (r, sampled_theta, z); time, phase)
+        f = field_at(fm, (r, sampled_theta, z); time, phase, zero_outside)
         s, c = map(W, sincos(theta))
     end
     return (_rotate_cylindrical(f[1], f[2], f[3], c, s)...,
             _rotate_cylindrical(f[4], f[5], f[6], c, s)...)
 end
 
-@inline function _interpolate_field(m::_FieldMeshData, position, rotation::T) where {T}
-    values = _sample_grid(m, position)
+@inline function _interpolate_field(m::_FieldMeshData, position, rotation::T, zero_outside) where {T}
+    values = _sample_grid(m, position, zero_outside)
     return ntuple(Val(6)) do i
         lane = m.component_lanes[i]
         iszero(lane) && return zero(T)
