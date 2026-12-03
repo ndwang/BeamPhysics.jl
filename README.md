@@ -1,10 +1,10 @@
 # BeamPhysics.jl
 
-[![Read the documentation](https://img.shields.io/badge/Read_the_documentation-4063D8?style=for-the-badge)](https://ndwang.github.io/BeamPhysics.jl/)
+[![DOCUMENTATION](https://img.shields.io/badge/DOCUMENTATION-4063D8?style=for-the-badge)](https://ndwang.github.io/BeamPhysics.jl/)
 
-BeamPhysics.jl is a Julia package for analyzing charged-particle beams and electromagnetic field maps in the openPMD standard, beamphysics extension.
+BeamPhysics.jl is a Julia package for analyzing charged-particle beams and electromagnetic field maps in the [openPMD BeamPhysics extension](https://github.com/openPMD/openPMD-standard/blob/upcoming-2.0.0/EXT_BeamPhysics.md).
 
-[openPMD BeamPhysics extension specification](https://github.com/openPMD/openPMD-standard/blob/upcoming-2.0.0/EXT_BeamPhysics.md)
+BeamPhysics.jl was inspired by Christopher Mayes and contributors’ Python package [openPMD-beamphysics](https://github.com/ChristopherMayes/openPMD-beamphysics).
 
 ## Installation
 
