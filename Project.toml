@@ -14,14 +14,17 @@ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 StatsBase = "2913bbd2-ae8a-5f71-8c99-4fb6c76f3a91"
 
 [weakdeps]
+Beamlines = "5bb90b03-0719-46b8-8ce4-1ef3afd3cd4b"
 Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 
 [extensions]
+BeamPhysicsBeamlinesExt = "Beamlines"
 BeamPhysicsPlotsExt = "Plots"
 
 [compat]
 Adapt = "4"
 AtomicAndPhysicalConstants = "0.12"
+Beamlines = "0.14.1"
 HDF5 = "0.17"
 Interpolations = "0.16.3"
 LinearAlgebra = "1"
@@ -32,8 +35,9 @@ StatsBase = "0.34"
 julia = "1.10"
 
 [extras]
+Beamlines = "5bb90b03-0719-46b8-8ce4-1ef3afd3cd4b"
 Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "Plots"]
+test = ["Test", "Beamlines", "Plots"]

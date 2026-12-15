@@ -158,6 +158,31 @@ keywords as `field_at`. For an axisymmetric map it samples the single stored
 plane and orients the fields at the query azimuth. Use the coordinate and
 vector conversion utilities independently when working with native samples.
 
+## Using a mesh with Beamlines.jl
+
+Loading Beamlines.jl and BeamPhysics.jl makes a `FieldMesh` callable as an
+`em_field` callback. The element holds the mesh itself, so changes to a
+shared mesh affect all elements that reference it.
+
+```julia
+using BeamPhysics, Beamlines
+
+fm = FieldMesh("solenoid.h5")
+sol = Solenoid(L=0.5, em_field=fm)
+sol.em_field.field_scale = 1.2
+Ex, Ey, Ez, Bx, By, Bz = sol.em_field(0.0, 0.0, 0.0, 0.0, sol.em_field_params)
+```
+
+Call `fm(x, y, s, t)` or `fm(x, y, s, t, nothing)`. Leave `em_field_params`
+at `nothing` and `em_field_normalized` at `false`. The result contains
+Cartesian electric fields in V/m and magnetic fields in T. Outside the grid
+all six components are zero.
+
+Supply map-local Cartesian coordinates in meters and time in seconds relative
+to the map's phase reference. The caller must apply element placement and
+anchor shifts before sampling. The callback uses `s` directly as the map's
+longitudinal coordinate.
+
 ## Field Properties
 
 ```julia
